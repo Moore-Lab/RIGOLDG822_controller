@@ -111,7 +111,28 @@ class DG822Output:
         if response:
             return response == "1" or response.upper() == "ON"
         return None
-    
+
+    def get_state_strict(self, channel: int = 1) -> Optional[bool]:
+        """
+        Query the output state, accepting only the replies the DG800 sends.
+
+        Same single query as get_state(), but anything other than ON/1 or
+        OFF/0 is None (unknown) instead of False. get_state() reads a stray
+        reply -- a late answer to an earlier query, an APPLy? string -- as
+        "off", which is harmless for a readiness check and wrong for a safety
+        check that would then wave a write through on a driving output.
+
+        Returns:
+            True if on, False if off, None if the reply is missing or unknown
+        """
+        response = self._conn.query(f":OUTPut{channel}:STATe?")
+        word = (response or "").strip().strip('"').upper()
+        if word in ("1", "ON"):
+            return True
+        if word in ("0", "OFF"):
+            return False
+        return None
+
     def is_enabled(self, channel: int = 1) -> bool:
         """
         Check if channel output is enabled.

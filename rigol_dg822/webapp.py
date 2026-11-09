@@ -69,12 +69,21 @@ for why those two exist. ``impedance`` is a number of ohms or the string
 ``"high-z"``, because JSON has no Infinity and the /load endpoint takes the same
 two forms back.
 
+Three more CH keys describe a channel reservation (``DG822Session.reserve``):
+``reserved`` (the reservation's owner and terms, or null), ``envelope_emf``
+(``[lo, hi]``, the open-circuit volts the cached settings put out, or null when
+they cannot be bounded) and ``tripped`` (the watchdog's last switch-off of the
+channel, or null). No route creates or lifts a reservation: they are made
+in-process by whatever owns the wiring, because this page is unauthenticated.
+
 Error convention, matching the dock: 404 for a thing that does not exist (a
-channel other than 1 or 2, an unknown preset, a missing file) · 422 for a value
-the instrument cannot accept · 503 when the instrument is not connected or a
-SCPI call fails. The body key is always ``detail``. Nothing escapes as a 500
-with a traceback: the session layer never raises, and a catch-all handler turns
-anything that slips through into a readable 503.
+channel other than 1 or 2, an unknown preset, a missing file) · 409 for a
+request a channel reservation refuses (the detail names the owner, the envelope
+and what to change) · 422 for a value the instrument cannot accept · 503 when
+the instrument is not connected or a SCPI call fails. The body key is always
+``detail``. Nothing escapes as a 500 with a traceback: the session layer never
+raises, and a catch-all handler turns anything that slips through into a
+readable 503.
 
 Never-raise, all the way down: this module imports and the app starts with no
 VISA implementation present, no instrument attached, and no static assets on
@@ -94,6 +103,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import numbers
 import os
 import re
 import threading
@@ -101,7 +111,7 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException
@@ -110,6 +120,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from . import arbitrary as arb
 from .arbitrary import ArbitraryWaveform, WaveformGenerator
 from .controller import DG822Controller
+from .output import DG822Output
 from .plot import WaveformPlotter
 from .sim import SIM_RESOURCE
 from .waveform import WaveformType
@@ -191,6 +202,15 @@ WAVEFORMS = ("sine", "square", "pulse", "ramp", "noise", "dc", "arbitrary")
 
 class _Unavailable(Exception):
     """The instrument could not be reached, or refused a command (-> 503)."""
+
+
+class ReservationError(Exception):
+    """A request conflicts with a channel reservation (-> 409).
+
+    Raised before the write it refuses is sent. The message is for the
+    operator: it names the owner, the envelope and what to change. See
+    ``DG822Session.reserve``.
+    """
 
 
 # --------------------------------------------------------------------------- #
@@ -430,8 +450,277 @@ class _TokenCache:
 
 
 # --------------------------------------------------------------------------- #
+# channel reservations — a voltage envelope a channel may not leave while it
+# drives (DG822Session.reserve; docs/DESIGN.md section 7)
+# --------------------------------------------------------------------------- #
+
+# The output stage is a fixed 50 ohm source and the load setting only changes
+# what the instrument DISPLAYS: "only the displayed values change ... the actual
+# output from the generator does not change" (user guide, Output Impedance). So
+# the open-circuit EMF is the displayed level times (R+50)/R for a numeric
+# setting R, and the displayed level itself for High-Z. Envelopes bound the EMF
+# because it is the most any load can see -- an input that is not the impedance
+# its datasheet says, a cable plugged in with the output on.
+SOURCE_OHMS = 50.0
+
+# Slack on an envelope edge. Levels read back to 7 significant digits and the
+# instrument rounds what it is sent, so a 5.000 V edge can come back a few mV
+# either side; 20 mV absorbs that and is far below what a logic input notices.
+ENVELOPE_TOLERANCE_V = 0.02
+
+# Shapes whose output stays between offset - amplitude/2 and offset +
+# amplitude/2 (DC: at the offset) -- the one level model an envelope can be
+# checked against. An arbitrary buffer is clipped to +-1 before upload and a
+# .RAF holds 14-bit codes of the same range, so it obeys the same bound. Noise
+# does not: its amplitude is the nominal Vpp of a random signal with no hard
+# peak. Whatever else the instrument can report (harmonic, PRBS, dual tone)
+# has no model here, so it is refused rather than guessed.
+_BOUNDED_FUNCTIONS = ("sine", "square", "pulse", "ramp", "arbitrary", "dc")
+
+# The set_params keys a reservation may leave live while its channel drives.
+# None of them moves a level: frequency and phase retime the waveform (a
+# frequency change can only clamp the amplitude DOWN, about the same offset),
+# duty, width and symmetry reshape it between the same two levels. Amplitude
+# and offset can never be live: set_params writes them one at a time,
+# amplitude first, so even a step between two good states passes through one
+# nobody checked.
+_LIVE_SAFE_KEYS = ("frequency", "phase", "duty_cycle", "pulse_width", "symmetry")
+
+#: What a reservation's watchdog may do when it finds the channel out of
+#: envelope. See DG822Session.reserve for when each one is the safe reaction.
+_ON_VIOLATION = ("switch_off", "restore_dc")
+
+_HIGH_Z_WORDS = ("high-z", "highz", "high z", "inf", "infinity")
+
+
+def _load_setting(load):
+    """A load setting in the form the session stores: "high-z" or ohms."""
+    if isinstance(load, str) and load.strip().lower() in _HIGH_Z_WORDS:
+        return "high-z"
+    try:
+        ohms = float(load)
+    except (TypeError, ValueError):
+        raise ValueError(f"load must be \"high-z\" or a number of ohms, got {load!r}")
+    if math.isinf(ohms) and ohms > 0:
+        return "high-z"
+    if not (DG822Output.MIN_IMPEDANCE <= ohms <= DG822Output.MAX_IMPEDANCE):
+        raise ValueError(f"load must be {DG822Output.MIN_IMPEDANCE}.."
+                         f"{DG822Output.MAX_IMPEDANCE} ohms or \"high-z\", got {load!r}")
+    return ohms
+
+
+def _emf_scale(impedance) -> Optional[float]:
+    """Open-circuit volts per displayed volt at a load setting; None if unknown."""
+    if impedance is None:
+        return None
+    if isinstance(impedance, str):
+        return 1.0 if impedance.strip().lower() in _HIGH_Z_WORDS else None
+    try:
+        ohms = float(impedance)
+    except (TypeError, ValueError):
+        return None
+    if math.isinf(ohms) and ohms > 0:
+        return 1.0
+    if not ohms > 0:                          # also catches NaN
+        return None
+    return (ohms + SOURCE_OHMS) / ohms
+
+
+def emf_envelope(function: Optional[str], amplitude: Optional[float],
+                 offset: Optional[float], impedance) -> Optional[List[float]]:
+    """``[lo, hi]``: the open-circuit volts a channel's settings put out.
+
+    Takes the values as ``channel(n)`` carries them: ``function`` in the page
+    vocabulary, ``amplitude`` (Vpp) and ``offset`` as DISPLAYED for the current
+    load setting (what :APPLy? reports), ``impedance`` "high-z" or ohms. None
+    when the settings cannot be bounded -- an unknown load, a level not read,
+    noise, or a shape with no level model::
+
+        >>> emf_envelope("square", 5.0, 2.5, "high-z")
+        [0.0, 5.0]
+        >>> emf_envelope("square", 5.0, 2.5, 50.0)      # 50 ohm doubles it
+        [0.0, 10.0]
+        >>> emf_envelope("square", 5.0, 2.5, 200.0)
+        [0.0, 6.25]
+    """
+    if function not in _BOUNDED_FUNCTIONS or offset is None:
+        return None
+    if function == "dc":
+        lo = hi = float(offset)
+    elif amplitude is None:
+        return None
+    else:
+        half = abs(float(amplitude)) / 2.0
+        lo, hi = float(offset) - half, float(offset) + half
+    scale = _emf_scale(impedance)
+    if scale is None:
+        return None
+    env = [lo * scale, hi * scale]
+    # JSON has no Infinity or NaN, and this travels in every /api/state.
+    return env if all(math.isfinite(v) for v in env) else None
+
+
+def _levels_needed(function: Optional[str]) -> Tuple[str, ...]:
+    """The values an envelope check of this shape has to have read."""
+    return ("function", "offset", "impedance") + (
+        () if function == "dc" else ("amplitude",))
+
+
+def _same_load(actual, wanted) -> bool:
+    if wanted == "high-z":
+        return actual == "high-z"
+    return (isinstance(actual, (int, float)) and not isinstance(actual, bool)
+            and abs(float(actual) - float(wanted)) <= 0.5)
+
+
+def _span_text(lo: float, hi: float) -> str:
+    # "0-5 V" reads naturally; with a minus sign in play the dash is ambiguous.
+    return f"{lo:g}{'-' if lo >= 0 else '..'}{hi:g} V"
+
+
+def _load_text(load) -> str:
+    if load == "high-z" or (isinstance(load, float) and math.isinf(load)):
+        return "High-Z"
+    return f"{float(load):g} ohm"
+
+
+def _keys_text(keys) -> str:
+    keys = list(keys)
+    if not keys:
+        return "nothing"
+    return keys[0] if len(keys) == 1 else ", ".join(keys[:-1]) + " and " + keys[-1]
+
+
+def _reservation_problems(res: dict, vals: dict):
+    """What breaks a reservation, judged ONLY on the keys present in ``vals``.
+
+    The watchdog passes exactly what one read got back, so a reply that was
+    dropped is never judged from a value an earlier read left in the cache.
+    Returns ``(problems, envelope)``: ``problems`` is a list of ``(kind,
+    detail)`` with kind "load", "function" or "envelope", and ``envelope`` is
+    the EMF ``[lo, hi]`` whenever it could be computed.
+    """
+    problems = []
+    if "impedance" in vals and not _same_load(vals["impedance"], res["load"]):
+        problems.append(("load", vals["impedance"]))
+    fn = vals.get("function")
+    if "function" in vals and fn not in _BOUNDED_FUNCTIONS:
+        problems.append(("function", (fn, vals.get("function_raw") or fn)))
+    env = None
+    if all(k in vals for k in _levels_needed(fn)):
+        env = emf_envelope(fn, vals.get("amplitude"), vals.get("offset"),
+                           vals["impedance"])
+        tol = ENVELOPE_TOLERANCE_V
+        if env is not None and not (res["vmin"] - tol <= env[0]
+                                    and env[1] <= res["vmax"] + tol):
+            problems.append(("envelope", env))
+        elif (env is None and fn in _BOUNDED_FUNCTIONS
+              and _emf_scale(vals["impedance"]) is not None):
+            # Everything was read and the shape has a level model, yet there is
+            # no envelope: a level came back NaN or infinite (Python's float()
+            # takes both). Not judging it would pass the gate and blind the
+            # watchdog on exactly the reply that cannot be trusted.
+            problems.append(("levels", {k: vals.get(k) for k in ("amplitude", "offset")
+                                        if k in vals}))
+    return problems, env
+
+
+def _levels_text(detail) -> str:
+    return ", ".join(f"{k} {v!r}" for k, v in detail.items())
+
+
+def _shape_text(detail) -> str:
+    fn, raw = detail
+    if fn == "noise":
+        return "noise, which has no hard peak"
+    return f"the {raw} waveform, which has no level model here"
+
+
+def _setting_text(vals: dict) -> str:
+    load = _load_text(vals.get("impedance"))
+    if vals.get("function") == "dc":
+        return f"DC {vals['offset']:g} V at {load}"
+    return (f"{vals.get('function')} {vals['amplitude']:g} Vpp on "
+            f"{vals['offset']:g} V at {load}")
+
+
+def _trip_reasons(res: dict, problems) -> str:
+    """The watchdog's finding, worded for the operator who finds it later."""
+    owner = res["owner"]
+    parts = []
+    for kind, detail in problems:
+        if kind == "envelope":
+            parts.append(f"its output left the {_span_text(res['vmin'], res['vmax'])} "
+                         f"envelope of {owner}: EMF {detail[0]:.2f}..{detail[1]:.2f} V")
+        elif kind == "load":
+            parts.append(f"its load setting is {_load_text(detail)}, and {owner} "
+                         f"requires {_load_text(res['load'])}")
+        elif kind == "levels":
+            parts.append(f"its levels read back as {_levels_text(detail)}, which "
+                         f"cannot be checked against {owner}'s envelope")
+        else:
+            parts.append(f"it is generating {_shape_text(detail)}, so {owner}'s "
+                         f"envelope cannot be held")
+    return "; ".join(parts)
+
+
+def _switch_on_refusal(n: int, res: dict, vals: dict, problems) -> str:
+    """Why a reserved channel stays off, and what to change so it may go on."""
+    owner, load = res["owner"], _load_text(res["load"])
+    found, fixes = [], []
+    for kind, detail in problems:
+        if kind == "load":
+            found.append(f"the load setting is {_load_text(detail)}")
+            fixes.append(f"set the load to {load}")
+        elif kind == "function":
+            found.append(_shape_text(detail))
+            fixes.append("choose sine, square, pulse, ramp, DC or an arbitrary "
+                         "waveform")
+        elif kind == "levels":
+            found.append(f"levels that read back as {_levels_text(detail)}, "
+                         f"which are not finite")
+            fixes.append("apply the levels again")
+        else:
+            found.append(f"{_setting_text(vals)}, which is EMF "
+                         f"{detail[0]:.2f}..{detail[1]:.2f} V")
+            # The limits as the operator types them: displayed volts at the
+            # load setting the reservation requires.
+            k = _emf_scale(res["load"]) or 1.0
+            lo, hi = res["vmin"] / k, res["vmax"] / k
+            fixes.append(f"keep offset - amplitude/2 >= {lo:g} V and offset + "
+                         f"amplitude/2 <= {hi:g} V as displayed at {load} (for "
+                         f"example {hi - lo:g} Vpp on {(hi + lo) / 2:g} V)")
+    return (f"CH{n} stays off: it is reserved by {owner} for "
+            f"{_span_text(res['vmin'], res['vmax'])} EMF at a {load} load "
+            f"setting, and a fresh read shows " + "; ".join(found)
+            + ". With the output off, " + "; ".join(fixes)
+            + ", then switch it on again.")
+
+
+# --------------------------------------------------------------------------- #
 # the session — the DG822 equivalent of camera_dock.webapp.CameraSession
 # --------------------------------------------------------------------------- #
+
+def _log_detached(line: str) -> None:
+    """Print ``line`` from its own thread. Never raises, never blocks the caller.
+
+    For lines written while the session lock is held. The panel logs to a cmd
+    console, and a console with text selected in it (QuickEdit) blocks every
+    write until the selection is cleared: printed under the lock, that would
+    hold up the nebulizer's timed OFF for as long as someone leaves a selection
+    in the window. The owner in the line is free text, so an encoding error is
+    swallowed too.
+    """
+    def emit():
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+    try:
+        threading.Thread(target=emit, name="dg822-log", daemon=True).start()
+    except Exception:
+        pass
+
 
 def _limit_warnings(c: dict) -> List[str]:
     """Everything about this channel the DG822 cannot actually honour.
@@ -508,6 +797,12 @@ class DG822Session:
         self._timers: Dict[int, threading.Timer] = {}
         self._run_gen: Dict[int, int] = {n: 0 for n in CHANNELS}
 
+        # Reservations (reserve()) and the watchdog's last switch-off, per
+        # channel. Kept out of _ch on purpose: reset() blanks _ch, and a
+        # reservation describes the wiring, which *RST does not change.
+        self._reserved: Dict[int, dict] = {}
+        self._tripped: Dict[int, dict] = {}
+
         self._state_cache: Optional[dict] = None
         self._state_at = 0.0
         # A full read is 9 SCPI round trips per channel. Several browser tabs
@@ -575,24 +870,39 @@ class DG822Session:
         if reason:
             return (f"no DG822 found - {reason}. Connect the simulator to work "
                     f"without hardware.")
+        held = getattr(self.controller.connection, "open_error", None)
+        if held:
+            return held
         if self.resource:
             return f"could not open {self.resource}"
         return ("no DG822 found on USB. Connect the simulator to work without "
                 "hardware.")
 
-    def stop(self) -> None:
+    def stop(self, keep_on: tuple = ()) -> None:
         """Outputs OFF, then release the VISA session. Never raises.
 
         Order matters and is the whole point: an output left driving after the
         process exits is a physical hazard, and closing the session first would
         leave it driving with nothing able to stop it.
+
+        ``keep_on`` names channels to leave DRIVING, for the rare load where a
+        stopped output is the hazard rather than the safe landing — a laser
+        whose current modulation input reads an absent output as the
+        front-panel current, and so comes on when the generator stops. The
+        caller is responsible for having already put such a channel at its own
+        safe level; this only declines to switch it off. Every channel not
+        named is switched off as usual, so the unused half of a generator
+        shared with such a load still goes quiet.
         """
+        keep = {n for n in keep_on}
         with self.lock:
             self._cancel_all_timers()
             try:
                 out = self.controller.output
                 if out is not None:
                     for n in CHANNELS:
+                        if n in keep:
+                            continue
                         try:
                             out.disable(n)
                         except Exception:
@@ -634,7 +944,8 @@ class DG822Session:
         a driving channel.
         """
         with self.lock:
-            self.disconnect()                 # outputs handled, timers cancelled
+            if not self._release():           # outputs handled, timers cancelled
+                return                        # a reserved output is still on: stay
             self.resource = SIM_RESOURCE if simulate else (resource or None)
             self.sim = simulate or (self.resource == SIM_RESOURCE)
             self.error = ""
@@ -649,23 +960,55 @@ class DG822Session:
         A TIMED run is not, though — the operator asked for it to stop at a
         fixed moment, and after this call nothing here can make that happen. So
         those channels go off now, while there is still a session to do it with.
+
+        A RESERVED channel goes off too, whatever its run mode: after this call
+        nothing reads it, so the watchdog is gone, and the VISA session is free
+        for another program to take. If that switch-off fails, the instrument
+        is NOT released (self.error says why), so the watchdog keeps running.
         """
         with self.lock:
-            timed = [n for n in CHANNELS if self._ch[n].get("off_at") is not None]
-            for n in timed:
-                try:
-                    _, out = self.require()
-                    out.disable(n)
-                    self._ch[n]["output"] = False
-                except Exception:
-                    pass
-            self._cancel_all_timers()
+            self._release()
+
+    def _release(self) -> bool:
+        """disconnect()'s body. False when a reserved output could not be
+        switched off and the instrument was therefore kept. Caller holds the lock."""
+        timed = [n for n in CHANNELS if self._ch[n].get("off_at") is not None]
+        for n in timed:
             try:
-                self.controller.disconnect()
+                _, out = self.require()
+                out.disable(n)
+                self._ch[n]["output"] = False
             except Exception:
                 pass
-            self.ok = False
-            self._state_cache = None
+        if self.ok:
+            stuck = []
+            for n in sorted(self._reserved):
+                # Sent even when the cache says off: the front panel's Output
+                # key does not tell the cache.
+                try:
+                    _, out = self.require()
+                    if not out.disable(n):
+                        stuck.append(n)
+                        continue
+                    self._ch[n]["output"] = False
+                except Exception:
+                    stuck.append(n)
+            if stuck:
+                names = ", ".join(f"CH{n} ({self._reserved[n]['owner']})" for n in stuck)
+                self.error = (f"the DG822 was NOT released: reserved {names} could "
+                              f"not be switched off, and once released nothing would "
+                              f"watch it. Switch it off at the instrument, then "
+                              f"disconnect again.")
+                self._invalidate()
+                return False
+        self._cancel_all_timers()
+        try:
+            self.controller.disconnect()
+        except Exception:
+            pass
+        self.ok = False
+        self._state_cache = None
+        return True
 
     # -- guards --------------------------------------------------------------
     def require(self):
@@ -682,6 +1025,378 @@ class DG822Session:
         """The driver reports a failed SCPI write as False, not an exception."""
         if not result:
             raise _Unavailable(f"instrument refused {what}")
+
+    # -- reservations --------------------------------------------------------
+    def reserve(self, n: int, *, owner: str, vmin: float, vmax: float,
+                load: str = "high-z",
+                live_keys: tuple = ("frequency", "phase"),
+                dc_level: bool = False,
+                on_violation: str = "switch_off") -> None:
+        """Hold channel ``n`` inside [vmin, vmax] volts of open-circuit EMF.
+
+        For a channel wired to an input that a wrong level would damage. While
+        the reservation stands, no path through this session drives the
+        channel outside its envelope:
+
+        - ``set_output(n, True)`` is refused (ReservationError, HTTP 409) unless
+          a fresh read under the lock shows the ``load`` setting, a shape with
+          a bounded level and an EMF envelope inside [vmin, vmax], give or take
+          ENVELOPE_TOLERANCE_V;
+        - while the output is ON, writes that rewrite levels or shape are
+          refused: apply, presets, arbitrary uploads, .RAF loads, set_load, and
+          set_params keys not in ``live_keys``. With the output off they go
+          through, because the switch-on is the gate;
+        - a read of the channel that finds it ON outside the envelope (the
+          front panel, anything behind the session's back) switches it OFF and
+          leaves a sticky warning. That shortens exposure; it cannot prevent
+          it. docs/DESIGN.md section 7 lists what is out of reach.
+
+        ``dc_level=True`` additionally opens :meth:`set_dc_level`, the one path
+        that may rewrite a level while a reserved output drives. It is sound
+        only for DC, and only for DC: a DC channel has exactly ONE level, so
+        writing the offset alone moves the output monotonically from one
+        checked value to the next and passes through no state nothing checked.
+        That is precisely what is untrue of amplitude-and-offset together,
+        which is why ``live_keys`` still refuses both. It exists for an input
+        that must be ramped rather than stepped — a laser diode's current
+        modulation, say.
+
+        ``on_violation`` is what the watchdog does when it finds the channel
+        driving outside the envelope:
+
+        - ``"switch_off"`` (default) — switch the output OFF. Right whenever
+          an output that has stopped is the safe condition for the load.
+        - ``"restore_dc"`` — re-assert the last level :meth:`set_dc_level`
+          commanded, keeping the output on, and only switch off if that
+          fails. For an input where zero volts is **not** safe — a laser whose
+          front-panel current sits at half power, so an output that stops
+          means the laser comes on — switching off is the more dangerous
+          reaction, and an uncontrolled waveform is worse than either.
+
+        Re-reserving under the same owner replaces the terms; another owner is
+        refused until the first releases. Reserving reads the channel at once,
+        so an output already driving outside the new envelope goes off now.
+        There is deliberately no HTTP route to reserve or release: the page is
+        unauthenticated, and a guard any browser can lift is not one::
+
+            s.reserve(2, owner="bench logic input", vmin=0.0, vmax=5.0)
+            s.apply(2, {"waveform": "square", "frequency": 1e3,
+                        "amplitude": 5.0, "offset": 2.5, "phase": 0.0})
+            s.set_output(2, True)          # checked: 0-5 V EMF at High-Z
+            s.set_params(2, {"frequency": 1.2e3})       # live
+            s.release(2)
+        """
+        n = self._check_channel(n)
+        owner = str(owner if owner is not None else "").strip()
+        if not owner:
+            raise ValueError("a reservation needs an owner: the name every "
+                             "refusal and the page show")
+        try:
+            lo, hi = float(vmin), float(vmax)
+        except (TypeError, ValueError):
+            raise ValueError(f"vmin and vmax must be numbers, got {vmin!r} and {vmax!r}")
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ValueError(f"the envelope must be finite with vmin < vmax, "
+                             f"got {vmin!r}..{vmax!r}")
+        want = _load_setting(load)
+        if isinstance(live_keys, str):
+            live_keys = (live_keys,)
+        keys = tuple(dict.fromkeys(str(k) for k in (live_keys or ())))
+        bad = [k for k in keys if k not in _LIVE_SAFE_KEYS]
+        if bad:
+            raise ValueError(
+                f"live_keys may only name {_keys_text(_LIVE_SAFE_KEYS)}, got "
+                f"{_keys_text(bad)}: amplitude and offset move the levels one "
+                f"write at a time, so they are never live on a reserved channel"
+                + (". A DC channel that must be ramped takes dc_level=True and "
+                   "set_dc_level() instead" if "offset" in bad else ""))
+        violation = str(on_violation or "").strip().lower()
+        if violation not in _ON_VIOLATION:
+            raise ValueError(
+                f"on_violation must be one of {_keys_text(_ON_VIOLATION)}, "
+                f"got {on_violation!r}")
+        if violation == "restore_dc" and not dc_level:
+            raise ValueError(
+                "on_violation='restore_dc' needs dc_level=True: there is no "
+                "level to restore unless the owner commands one")
+        with self.lock:
+            held = self._reserved.get(n)
+            if held is not None and held["owner"] != owner:
+                raise ReservationError(
+                    f"CH{n} is already reserved by {held['owner']} "
+                    f"({_span_text(held['vmin'], held['vmax'])} EMF); it has to "
+                    f"release it before {owner} can reserve it")
+            self._reserved[n] = {
+                "owner": owner, "vmin": lo, "vmax": hi, "load": want,
+                "live_keys": keys, "tolerance_v": ENVELOPE_TOLERANCE_V,
+                "dc_level": bool(dc_level), "on_violation": violation,
+                # The level set_dc_level last wrote, for restore_dc to re-assert.
+                # None until the owner commands one, so a violation before any
+                # command falls through to switching off.
+                "dc_last": held.get("dc_last") if held else None,
+                "since": time.time()}
+            self.read_channel(n)              # the watchdog judges what is driving now
+
+    def set_dc_level(self, n: int, volts: float) -> dict:
+        """Write a reserved DC channel's level, live, with the output driving.
+
+        The single exception to "a reserved channel's levels are only rewritten
+        with the output off", and narrow on purpose:
+
+        - the channel must hold a ``dc_level=True`` reservation;
+        - it must actually be generating DC, read fresh under the lock, not
+          taken from the cache — a channel that is on a sine is refused rather
+          than having an offset slid underneath a waveform;
+        - its load setting must still be the reserved one, because the EMF a
+          given offset produces depends on it;
+        - the resulting open-circuit EMF must land inside the envelope. The
+          value is CLAMPED to it rather than refused, so a ramp that overshoots
+          by rounding stops at the edge instead of aborting half way.
+
+        Only ``:VOLTage:OFFSet`` goes out — one write, one level, monotonic
+        from the previous checked value to this one. Returns the channel read.
+
+        Callers ramp by calling this repeatedly; the session does not own a
+        ramp thread, because what a safe rate is belongs to whatever is wired
+        to the channel, not to the generator.
+        """
+        n = self._check_channel(n)
+        try:
+            want = float(volts)
+        except (TypeError, ValueError):
+            raise ValueError(f"volts must be a number, got {volts!r}")
+        if not math.isfinite(want):
+            raise ValueError(f"volts must be finite, got {volts!r}")
+
+        with self.lock:
+            res = self._reserved.get(n)
+            if res is None or not res.get("dc_level"):
+                raise ReservationError(
+                    f"CH{n} has no dc_level reservation, so set_dc_level is not "
+                    f"open on it: reserve it with dc_level=True, or set the "
+                    f"offset with the output off")
+            wf, _ = self.require()
+            fresh = self._read_channel(n)
+            self._invalidate()
+
+            fn = fresh.get("function")
+            if fn != "dc":
+                raise ReservationError(
+                    f"CH{n} is generating {fn or 'an unknown shape'}, not DC, so "
+                    f"its level was not written: set_dc_level slides one level, "
+                    f"which only means anything on DC. Apply DC with the output "
+                    f"off first.")
+            if "impedance" not in fresh or not _same_load(fresh["impedance"],
+                                                          res["load"]):
+                raise ReservationError(
+                    f"CH{n}'s load setting is {_load_text(fresh.get('impedance'))} "
+                    f"and {res['owner']} requires {_load_text(res['load'])}, so its "
+                    f"level was not written: the EMF an offset produces depends on it")
+
+            scale = _emf_scale(fresh["impedance"])
+            if scale is None or scale <= 0:
+                raise _Unavailable(
+                    f"CH{n}'s load setting did not read back usably, so its level "
+                    f"was not written")
+            # Clamp in EMF, which is what the reservation is written in, then
+            # convert back to the displayed offset the instrument takes.
+            tol = ENVELOPE_TOLERANCE_V
+            emf = max(res["vmin"], min(res["vmax"], want * scale))
+            offset = emf / scale
+            self._ok(wf.set_offset(n, offset), ":VOLTage:OFFSet")
+            res["dc_last"] = offset
+            self._ch[n]["offset"] = offset
+            self._invalidate()
+            out = self.read_channel(n)
+            out["requested_volts"] = want
+            out["clamped"] = abs(emf - want * scale) > tol
+            return out
+
+    def release(self, n: int) -> None:
+        """Lift channel ``n``'s reservation. Idempotent; sends nothing.
+
+        A watchdog warning stays on the channel until it is next switched on,
+        because what it reports still happened.
+        """
+        n = self._check_channel(n)
+        with self.lock:
+            self._reserved.pop(n, None)
+
+    def reservation(self, n: int) -> Optional[dict]:
+        """Channel ``n``'s reservation as JSON-ready data, or None."""
+        n = self._check_channel(n)
+        with self.lock:
+            res = self._reserved.get(n)
+            if res is None:
+                return None
+            d = dict(res)
+            d["live_keys"] = list(res["live_keys"])
+            return d
+
+    @staticmethod
+    def _check_channel(n) -> int:
+        """``n`` as the int 1 or 2, else LookupError (HTTP 404).
+
+        Every public method that takes a channel starts here. The reservation
+        guards look the channel up by exactly the value they are given, while
+        the driver formats any value into SCPI: "2" would find no reservation
+        and still reach :SOURce2. A bool is refused too, since True == 1.
+        """
+        if (isinstance(n, numbers.Integral) and not isinstance(n, bool)
+                and int(n) in CHANNELS):
+            return int(n)
+        raise LookupError(f"no channel {n!r} - the DG822 has 1 and 2")
+
+    def _refuse_while_on(self, n: int, what: str) -> None:
+        """Refuse ``what`` while reserved channel ``n`` drives. Caller holds the lock.
+
+        A write that rewrites levels or shape passes through states nothing
+        checks -- the instrument's order inside one APPLy is undocumented, and
+        set_params writes amplitude before offset -- so on a reserved channel it
+        is only sent with the output off. Costs one query, and only here.
+        """
+        res = self._reserved.get(n)
+        if res is None:
+            return
+        _, out = self.require()
+        # Asked, not taken from the cache: the cache is as old as the last
+        # poll, and the front panel's Output key tells the session nothing.
+        # Strict, so a stray reply is "unknown" (503), never "off" (sent).
+        on = out.get_state_strict(n)
+        if on is None:
+            raise _Unavailable(
+                f"could not read CH{n}'s output state, so {what} was not sent: "
+                f"CH{n} is reserved by {res['owner']}, and on a reserved channel "
+                f"that write goes out only with the output confirmed off")
+        self._ch[n]["output"] = bool(on)
+        if not on:
+            return
+        c = self._ch[n]
+        env = emf_envelope(c.get("function"), c.get("amplitude"), c.get("offset"),
+                           c.get("impedance"))
+        now = f", now at EMF {env[0]:.2f}..{env[1]:.2f} V" if env else ""
+        raise ReservationError(
+            f"CH{n} is reserved by {res['owner']} for "
+            f"{_span_text(res['vmin'], res['vmax'])} EMF at a "
+            f"{_load_text(res['load'])} load setting, and its output is ON{now}, "
+            f"so {what} was not sent: it rewrites levels or shape, through states "
+            f"nothing checks. Switch CH{n} off first (switching it on again checks "
+            f"the new levels), or change only {_keys_text(res['live_keys'])} "
+            f"while it runs.")
+
+    def _gate_switch_on(self, n: int, res: dict) -> None:
+        """The check a reserved channel passes before :OUTPut<n> ON.
+
+        Caller holds the lock, so nothing in this process can change the channel
+        between this read and the switch-on. The read is the ordinary channel
+        read (8 queries; 13 for DC and noise, whose APPLy? reply carries DEF
+        placeholders and sends the read to the five single getters; all of them
+        answered by fw 00.02.06) and judges
+        only what it got back; it also runs the watchdog, so a channel found ON
+        outside its envelope is switched off before the refusal.
+        """
+        fresh = self._read_channel(n)
+        self._invalidate()
+        problems, _ = _reservation_problems(res, fresh)
+        if problems:
+            raise ReservationError(_switch_on_refusal(n, res, fresh, problems))
+        missing = [k for k in _levels_needed(fresh.get("function")) if k not in fresh]
+        if missing:
+            raise _Unavailable(
+                f"CH{n} stays off: it is reserved by {res['owner']} and the "
+                f"instrument did not report its {_keys_text(missing)}, so its "
+                f"levels cannot be checked. Try again; if it persists, check the "
+                f"connection")
+
+    def _watchdog(self, n: int, fresh: dict) -> None:
+        """React when this read found reserved channel ``n`` driving outside
+        its reservation. Caller holds the lock. Never raises.
+
+        Runs at the end of every channel read, so its reaction time is the read
+        interval: whatever reads the channel (the page and dashboard polls, an
+        owner's own read_channel) bounds the exposure. The levels are judged
+        only on values this read got back, so one dropped level reply never
+        cuts a good output. The output state is the other way round: only an
+        output this read saw OFF is left alone, because an unreadable state may
+        be a driving one.
+
+        What it then does is the reservation's ``on_violation``. Switching OFF
+        is the default and is right whenever a stopped output is the safe
+        condition for the load — the usual case, and the only one until a laser
+        arrived whose MOD IN reads an absent output as half power. For that one,
+        ``restore_dc`` puts the commanded level back and leaves the output
+        driving. Switching off is still the fallback when the level cannot be
+        restored, because by then the channel is outside its envelope and an
+        uncontrolled waveform is worse than whatever an off output rests at —
+        but it is reported as the hazard it is rather than as a safe landing.
+        """
+        res = self._reserved.get(n)
+        if res is None or fresh.get("output") is False:
+            return
+        problems, _ = _reservation_problems(res, fresh)
+        if not problems:
+            return
+        confirmed_on = fresh.get("output") is True
+        why = _trip_reasons(res, problems)
+        stamp = time.strftime("%H:%M:%S")
+
+        # An input where a stopped output is NOT the safe condition: try to put
+        # the commanded level back and leave the channel driving. Only if that
+        # fails do we fall through to switching off, because whatever is on the
+        # channel now is outside the envelope and an uncontrolled waveform is
+        # worse than the resting level an off output leaves behind.
+        if res.get("on_violation") == "restore_dc" and res.get("dc_last") is not None:
+            try:
+                wf, _ = self.require()
+                self._ok(wf.set_offset(n, res["dc_last"]), ":VOLTage:OFFSet")
+                restored = bool(self._read_channel(n).get("function") == "dc")
+            except Exception:
+                restored = False
+            if restored:
+                msg = (f"CH{n} was driving outside its reservation and has been "
+                       f"put back to DC {res['dc_last']:g} V: {why} ({stamp}). "
+                       f"The output was left ON deliberately — {res['owner']} "
+                       f"treats a stopped output as the unsafe state.")
+                self._tripped[n] = {"at": time.time(), "message": msg}
+                self._invalidate()
+                _log_detached(f"[dg822] {msg}")
+                return
+
+        try:
+            _, out = self.require()
+            switched = bool(out.disable(n))
+        except Exception:
+            switched = False
+        if switched:
+            # Only now: a timed run's own deadline is its switch-off, and a
+            # failed OFF above must not take that away too.
+            self._cancel_timer(n)
+            self._ch[n]["output"] = False
+            fresh["output"] = False
+            if confirmed_on:
+                msg = (f"CH{n} switched OFF: {why} ({stamp}). It stays off until "
+                       f"it is switched on again, which checks the levels first.")
+            else:
+                msg = (f"CH{n} sent OFF: its output state did not read back as "
+                       f"ON or OFF, and {why} ({stamp}). It stays off until it "
+                       f"is switched on again, which checks the levels first.")
+            if res.get("on_violation") == "restore_dc":
+                # The fallback fired, so the owner's unsafe state is now the
+                # live one. Say so where it cannot be missed.
+                msg += (f" WARNING: {res['owner']} treats a stopped output as "
+                        f"UNSAFE and its level could not be restored, so this "
+                        f"switch-off is itself the hazard — check the hardware now.")
+                self.error = msg
+        else:
+            # Still driving, so the next read tries again; until then this is
+            # the one thing the operator must act on.
+            msg = (f"CH{n} is driving outside its reservation and could NOT be "
+                   f"switched off: {why} ({stamp}). Switch it off at the "
+                   f"instrument.")
+            self.error = msg
+        self._tripped[n] = {"at": time.time(), "message": msg}
+        self._invalidate()
+        _log_detached(f"[dg822] {msg}")
 
     # -- state ---------------------------------------------------------------
     def state(self, *, refresh: bool = True) -> dict:
@@ -708,21 +1423,34 @@ class DG822Session:
 
     def channel(self, n: int) -> dict:
         """One channel's public view (the internal arb buffer stays server-side)."""
+        n = self._check_channel(n)
         with self.lock:
             d = dict(self._ch[n])
             d.pop("arb_data", None)
             d["warnings"] = _limit_warnings(d)
+            trip = self._tripped.get(n)
+            if trip:
+                # First, and in the list every front end already paints: a
+                # switch-off nobody asked for is the line the operator needs.
+                d["warnings"].insert(0, trip["message"])
+            d["tripped"] = dict(trip) if trip else None
+            d["reserved"] = self.reservation(n)
+            env = emf_envelope(d.get("function"), d.get("amplitude"),
+                               d.get("offset"), d.get("impedance"))
+            d["envelope_emf"] = [round(v, 6) for v in env] if env else None
             return d
 
     def arb_buffer(self, n: int) -> Optional[np.ndarray]:
         """The samples last uploaded to this channel, for the preview to draw.
         None once a .RAF was loaded instrument-side, where the host never saw
         them."""
+        n = self._check_channel(n)
         with self.lock:
             return self._ch[n].get("arb_data")
 
     def read_channel(self, n: int) -> dict:
         """Force a fresh read of one channel, then return it."""
+        n = self._check_channel(n)
         with self.lock:
             if self.ok:
                 try:
@@ -751,9 +1479,14 @@ class DG822Session:
                 self.error = f"CH{n} read failed: {exc}"
         self._state_at = time.time()
 
-    def _read_channel(self, n: int) -> None:
+    def _read_channel(self, n: int) -> dict:
+        """Refresh channel ``n``'s cache from the instrument, then return what
+        THIS read got back -- unlike the cache, which keeps whatever an earlier
+        read left when a reply is dropped. The reservation checks judge only
+        the returned values."""
         wf, out = self.require()
         c = self._ch[n]
+        fresh: dict = {}
 
         # One ':SOURceN:APPLy?' instead of five separate getters: the reply
         # carries function, frequency, amplitude, offset and phase together, so
@@ -764,25 +1497,28 @@ class DG822Session:
             c["function_raw"] = raw
             c["function"] = _canon_function(raw)
             c["frequency"], c["amplitude"], c["offset"], c["phase"] = freq, amp, off, ph
+            fresh.update(function_raw=raw, function=c["function"], frequency=freq,
+                         amplitude=amp, offset=off, phase=ph)
         else:
             # A firmware that answers APPLy? differently must not blank the page.
             raw = wf.get_function(n)
             if raw:
                 c["function_raw"] = raw
                 c["function"] = _canon_function(raw)
+                fresh.update(function_raw=raw, function=c["function"])
             for key, getter in (("frequency", wf.get_frequency),
                                 ("amplitude", wf.get_amplitude),
                                 ("offset", wf.get_offset),
                                 ("phase", wf.get_phase)):
                 v = getter(n)
                 if v is not None:
-                    c[key] = v
+                    c[key] = fresh[key] = v
 
         for key, getter in (("duty_cycle", wf.get_square_duty_cycle),
                             ("symmetry", wf.get_ramp_symmetry)):
             v = getter(n)
             if v is not None:
-                c[key] = v
+                c[key] = fresh[key] = v
 
         # arb_name is host-tracked (upload and load_raf set it), never queried.
         # This read used to send :SOURce<n>:FUNCtion:ARBitrary?, which is not in
@@ -820,9 +1556,11 @@ class DG822Session:
                 except ValueError:
                     pass
 
-        st = out.get_state(n)
+        # Same query either way. A reserved channel parses it strictly: a stray
+        # reply read as "off" would blind the watchdog below on a driving output.
+        st = out.get_state_strict(n) if n in self._reserved else out.get_state(n)
         if st is not None:
-            c["output"] = bool(st)
+            c["output"] = fresh["output"] = bool(st)
             if not st:
                 # The instrument's output went off (front panel, *RST, a timer
                 # that already fired) — a run is not in progress any more.
@@ -833,7 +1571,8 @@ class DG822Session:
         if imp is not None:
             # JSON has no Infinity. High-Z travels as the same string the /load
             # endpoint accepts, so the page round-trips it without a special case.
-            c["impedance"] = "high-z" if math.isinf(imp) else float(imp)
+            c["impedance"] = fresh["impedance"] = (
+                "high-z" if math.isinf(imp) else float(imp))
 
         pol = out.get_polarity(n)
         if pol:
@@ -842,6 +1581,10 @@ class DG822Session:
         sync = out.get_sync_state(n)
         if sync is not None:
             c["sync"] = bool(sync)
+
+        if n in self._reserved:
+            self._watchdog(n, fresh)
+        return fresh
 
     # -- timed runs ----------------------------------------------------------
     def _cancel_timer(self, n: int) -> None:
@@ -908,6 +1651,11 @@ class DG822Session:
 
     # -- writes --------------------------------------------------------------
     def apply(self, n: int, payload: dict) -> dict:
+        return self._apply(n, payload, "an apply (shape, frequency, amplitude "
+                                       "and offset in one APPLy)")
+
+    def _apply(self, n: int, payload: dict, what: str) -> dict:
+        n = self._check_channel(n)
         wave = _canon_waveform(_text(payload, "waveform", "sine"))
         freq = _num(payload, "frequency", 1000.0)
         amp = _num(payload, "amplitude", 5.0)
@@ -921,6 +1669,7 @@ class DG822Session:
 
         with self.lock:
             self.require()
+            self._refuse_while_on(n, what)
             ctl = self.controller
             c = self._ch[n]
             if wave == "sine":
@@ -970,6 +1719,7 @@ class DG822Session:
             return self.read_channel(n)
 
     def set_params(self, n: int, payload: dict) -> dict:
+        n = self._check_channel(n)
         known = ("frequency", "amplitude", "offset", "phase", "duty_cycle",
                  "pulse_width", "symmetry")
         given = [k for k in known if k in payload and payload[k] is not None]
@@ -978,6 +1728,13 @@ class DG822Session:
 
         with self.lock:
             wf, _ = self.require()
+            res = self._reserved.get(n)
+            if res is not None:
+                # The whole payload or none of it: refusing part-way would
+                # leave the first writes sent and the rest not.
+                held = [k for k in given if k not in res["live_keys"]]
+                if held:
+                    self._refuse_while_on(n, f"a change of {_keys_text(held)}")
             c = self._ch[n]
             for key in given:
                 v = _num(payload, key)
@@ -1012,8 +1769,19 @@ class DG822Session:
 
     def set_output(self, n: int, on: bool, seconds: Optional[float] = None,
                    cycles: Optional[int] = None) -> dict:
+        n = self._check_channel(n)
         with self.lock:
             _, out = self.require()
+            # Everything that can refuse a switch-on is judged before the timer
+            # below goes, so a refused one leaves a run in progress exactly as
+            # it was, deadline included. A bad duration used to be judged after
+            # the cancel, so a rejected request during a nebulizer burst left
+            # CH1 on with no timer. The plan sends nothing: CH1's SCPI is as it was.
+            if on:
+                mode, duration = self._run_plan(n, seconds, cycles)
+                res = self._reserved.get(n)
+                if res is not None:
+                    self._gate_switch_on(n, res)
             # Any new output command supersedes a run in progress, so its timer
             # goes first — otherwise the old one would switch off the new run.
             self._cancel_timer(n)
@@ -1023,54 +1791,64 @@ class DG822Session:
                 self._invalidate()
                 return self.read_channel(n)
 
-            mode, duration = "continuous", None
-            if seconds is not None and cycles is not None:
-                raise ValueError("give either 'seconds' or 'cycles', not both")
-            if seconds is not None:
-                if seconds <= 0:
-                    raise ValueError("seconds must be positive")
-                if seconds > MAX_RUN_SECONDS:
-                    raise ValueError(
-                        f"seconds must be at most {MAX_RUN_SECONDS:g} "
-                        f"({MAX_RUN_SECONDS / 3600:g} h): a longer run cannot be "
-                        f"scheduled, and enabling the output for one that cannot "
-                        f"be scheduled would leave it driving with no timer to "
-                        f"switch it off. Use a continuous run instead.")
-                mode, duration = "timed", float(seconds)
-            elif cycles is not None:
-                if cycles <= 0:
-                    raise ValueError("cycles must be a positive whole number")
-                freq = self._ch[n].get("frequency") or 0.0
-                if freq <= 0:
-                    raise ValueError(
-                        "cannot time an N-cycle burst: this channel has no "
-                        "positive frequency (noise and DC have none)")
-                # GUI parity, and worth being plain about: an N-cycle run is a
-                # HOST timer of cycles/frequency, not the instrument's :BURSt
-                # mode. The count is nominal — accurate to the scheduler, not to
-                # the waveform — and the last cycle is not gated.
-                mode, duration = "cycles", float(cycles) / freq
-                # Same ceiling, reached the indirect way: the guide allows a
-                # frequency down to 1 uHz, so a few cycles at the bottom of the
-                # range is already days of runtime.
-                if duration > MAX_RUN_SECONDS:
-                    raise ValueError(
-                        f"{cycles:g} cycles at {freq:g} Hz is {duration:g} s, "
-                        f"over the {MAX_RUN_SECONDS:g} s ceiling for a timed "
-                        f"run. Lower the cycle count, raise the frequency, or "
-                        f"use a continuous run.")
             self._ok(out.enable(n), f"OUTPut{n} ON")
             self._ch[n]["output"] = True
+            # The watchdog's warning describes the last time this channel went
+            # off on its own; switching it on deliberately closes that story.
+            self._tripped.pop(n, None)
             if duration is not None:
                 self._schedule_off(n, duration, mode)
             self._invalidate()
             return self.read_channel(n)
 
+    def _run_plan(self, n: int, seconds: Optional[float],
+                  cycles: Optional[int]) -> Tuple[str, Optional[float]]:
+        """(mode, duration) for an output-on, or ValueError. Sends nothing and
+        changes nothing, so it can be asked before anything is touched."""
+        mode, duration = "continuous", None
+        if seconds is not None and cycles is not None:
+            raise ValueError("give either 'seconds' or 'cycles', not both")
+        if seconds is not None:
+            if seconds <= 0:
+                raise ValueError("seconds must be positive")
+            if seconds > MAX_RUN_SECONDS:
+                raise ValueError(
+                    f"seconds must be at most {MAX_RUN_SECONDS:g} "
+                    f"({MAX_RUN_SECONDS / 3600:g} h): a longer run cannot be "
+                    f"scheduled, and enabling the output for one that cannot "
+                    f"be scheduled would leave it driving with no timer to "
+                    f"switch it off. Use a continuous run instead.")
+            mode, duration = "timed", float(seconds)
+        elif cycles is not None:
+            if cycles <= 0:
+                raise ValueError("cycles must be a positive whole number")
+            freq = self._ch[n].get("frequency") or 0.0
+            if freq <= 0:
+                raise ValueError(
+                    "cannot time an N-cycle burst: this channel has no "
+                    "positive frequency (noise and DC have none)")
+            # GUI parity, and worth being plain about: an N-cycle run is a
+            # HOST timer of cycles/frequency, not the instrument's :BURSt
+            # mode. The count is nominal — accurate to the scheduler, not to
+            # the waveform — and the last cycle is not gated.
+            mode, duration = "cycles", float(cycles) / freq
+            # Same ceiling, reached the indirect way: the guide allows a
+            # frequency down to 1 uHz, so a few cycles at the bottom of the
+            # range is already days of runtime.
+            if duration > MAX_RUN_SECONDS:
+                raise ValueError(
+                    f"{cycles:g} cycles at {freq:g} Hz is {duration:g} s, "
+                    f"over the {MAX_RUN_SECONDS:g} s ceiling for a timed "
+                    f"run. Lower the cycle count, raise the frequency, or "
+                    f"use a continuous run.")
+        return mode, duration
+
     def set_load(self, n: int, impedance) -> dict:
+        n = self._check_channel(n)
         with self.lock:
             _, out = self.require()
-            if isinstance(impedance, str) and impedance.strip().lower() in (
-                    "high-z", "highz", "high z", "inf", "infinity"):
+            if isinstance(impedance, str) and impedance.strip().lower() in _HIGH_Z_WORDS:
+                self._refuse_while_on(n, "a load-setting change")
                 self._ok(out.set_impedance_high_z(n), f"OUTPut{n}:LOAD INFinity")
             else:
                 try:
@@ -1085,11 +1863,13 @@ class DG822Session:
                     raise ValueError(
                         f"impedance must be {out.MIN_IMPEDANCE}..{out.MAX_IMPEDANCE} "
                         f"ohms or \"high-z\", got {ohms}")
+                self._refuse_while_on(n, "a load-setting change")
                 self._ok(out.set_impedance(n, ohms), f"OUTPut{n}:LOAD")
             self._invalidate()
             return self.read_channel(n)
 
     def set_polarity(self, n: int, inverted: bool) -> dict:
+        n = self._check_channel(n)
         with self.lock:
             _, out = self.require()
             self._ok(out.set_polarity_inverted(n) if inverted
@@ -1098,6 +1878,7 @@ class DG822Session:
             return self.read_channel(n)
 
     def set_sync(self, n: int, on: bool) -> dict:
+        n = self._check_channel(n)
         with self.lock:
             _, out = self.require()
             self._ok(out.enable_sync(n) if on else out.disable_sync(n),
@@ -1111,6 +1892,9 @@ class DG822Session:
             # *RST drops both outputs, so the host timers are meaningless now.
             self._cancel_all_timers()
             self._ok(self.controller.reset(), "*RST")
+            # Reservations stay: *RST switches the outputs off and restores a
+            # 5 Vpp sine on 0 V, which the switch-on gate then refuses for any
+            # envelope that excludes it.
             for n in CHANNELS:
                 self._ch[n] = self._blank_channel()
             self._invalidate()
@@ -1138,6 +1922,13 @@ class DG822Session:
                         "reason": f"{type(exc).__name__}: {exc}"}
             devices = [{"resource": r, "idn": i, "sim": r == SIM_RESOURCE}
                        for r, i in found]
+            # The box this session holds is refused to discovery's own *IDN?
+            # by the exclusive lock (connection._open_owned), so it would drop
+            # out of the list it is connected to.
+            if (self.ok and not self.sim and self.resource
+                    and all(d["resource"] != self.resource for d in devices)):
+                devices.insert(0, {"resource": self.resource,
+                                   "idn": self.controller.idn or "", "sim": False})
             return {"devices": devices,
                     "reason": self.controller.connection.backend_error or ""}
 
@@ -1145,8 +1936,10 @@ class DG822Session:
     def upload_arb(self, n: int, data: np.ndarray, *, name: str,
                    frequency: Optional[float], amplitude: float, offset: float,
                    phase: Optional[float] = None, save_raf: bool = True) -> dict:
+        n = self._check_channel(n)
         with self.lock:
             self.require()
+            self._refuse_while_on(n, "an arbitrary-waveform upload")
             self._upload_locked(n, data, name=name, frequency=frequency,
                                 amplitude=amplitude, offset=offset, phase=phase,
                                 save_raf=save_raf, pre_clear=True)
@@ -1211,8 +2004,13 @@ class DG822Session:
         c["sample_rate"] = freq * points
 
     def load_raf(self, n: int, name: str) -> dict:
+        n = self._check_channel(n)
         with self.lock:
             wf, _ = self.require()
+            # Guards channel n only. The load names no channel on the wire, so
+            # the instrument picks one (CH1 by the guide's remarks, "the current
+            # channel" by its example) -- see docs/DESIGN.md section 7.
+            self._refuse_while_on(n, f"loading {name!r}")
             self._ok(wf.load_arb_file(name), f'MMEMory:LOAD "{name}"')
             self._ch[n]["arb_name"] = name
             self._ch[n]["arb_loaded"] = True
@@ -1242,7 +2040,8 @@ class DG822Session:
             return _parse_catalog(raw)
 
     def apply_preset(self, preset: dict, n: int) -> dict:
-        return self.apply(n, dict(preset["channel_defaults"]))
+        return self._apply(n, dict(preset["channel_defaults"]),
+                           f"the preset {preset.get('id', 'preset')!r}")
 
 
 def _parse_apply(reply: Optional[str]):
@@ -1609,10 +2408,14 @@ def start(session: DG822Session) -> None:
         session.ok, session.error = False, f"{type(exc).__name__}: {exc}"
 
 
-def stop(session: DG822Session) -> None:
-    """Outputs off, then release the instrument. Never raises."""
+def stop(session: DG822Session, keep_on: tuple = ()) -> None:
+    """Outputs off, then release the instrument. Never raises.
+
+    ``keep_on`` passes through to :meth:`DG822Session.stop` for a channel whose
+    load makes a stopped output the hazard; see there.
+    """
     try:
-        session.stop()
+        session.stop(keep_on=keep_on)
     except Exception as exc:
         print(f"[dg822] error during stop: {exc}", flush=True)
 
@@ -1661,14 +2464,17 @@ def create_app(session: DG822Session, *, manage_lifecycle: bool = True):
     def call(fn, *args, **kwargs):
         """Run an instrument operation, mapping failures onto the contract.
 
-        404 the thing does not exist · 422 the value cannot be accepted ·
-        503 not connected, or the instrument refused. One funnel rather than a
-        try/except in every endpoint, so the mapping cannot drift between them.
+        404 the thing does not exist · 409 a channel reservation refuses it ·
+        422 the value cannot be accepted · 503 not connected, or the instrument
+        refused. One funnel rather than a try/except in every endpoint, so the
+        mapping cannot drift between them.
         """
         try:
             return fn(*args, **kwargs)
         except HTTPException:
             raise
+        except ReservationError as exc:
+            raise HTTPException(409, str(exc))
         except _Unavailable as exc:
             raise HTTPException(503, str(exc))
         except ValueError as exc:

@@ -141,6 +141,9 @@ if (window.parent !== window) document.documentElement.classList.add("embedded")
       <input type="text" id="arb-upoff" class="num s" value="0">
       <button id="arb-upload">upload</button>
     </div>
+    <!-- Shown only while the chosen channel is reserved and its output is on:
+         the server would refuse the upload (409), so the page says why first. -->
+    <div class="hint lockhint" id="arb-uplock" hidden></div>
 
     <div class="row">
       <span class="lbl fixed">Saved CSV</span>
@@ -158,6 +161,7 @@ if (window.parent !== window) document.documentElement.classList.add("embedded")
       </select>
       <button id="arb-storeraf" class="ghost">store current</button>
     </div>
+    <div class="hint lockhint" id="arb-raflock" hidden></div>
 
     <div class="statusline" id="arb-stat"></div>
     <div class="hint" id="arb-dir"></div>
@@ -173,6 +177,7 @@ if (window.parent !== window) document.documentElement.classList.add("embedded")
       <label class="chk"><input type="radio" name="preset-ch" value="both"> both</label>
     </div>
     <div class="row" id="preset-list"></div>
+    <div class="hint lockhint" id="preset-lock" hidden></div>
     <div class="statusline" id="preset-stat"></div>
     <div class="notice" id="preset-notice" hidden></div>
   </div>

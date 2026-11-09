@@ -111,6 +111,35 @@ Nothing in the driver raises. With no VISA implementation installed,
 `discover_devices()` reports "no devices found" plus the reason and offers the
 simulator instead of throwing `Could not locate a VISA implementation`.
 
+### Reserving a channel (web session)
+
+On the xsphere rig, CH2 drives the 0-5 V TTL/CMOS EXT REF IN of a Thorlabs
+MC2000B chopper. A wrong level there damages the chopper, so the code that owns
+that wiring reserves the channel in the web session (`rigol_dg822.webapp`):
+
+```python
+s.reserve(2, owner="MC2000B EXT REF IN", vmin=0.0, vmax=5.0)   # High-Z load by default
+```
+
+From then on the session behaves as follows:
+- **Switching on is checked.** `set_output(2, True)` goes through only if a fresh read shows
+  the High-Z load setting, a bounded waveform, and 0-5 V of open-circuit EMF. The EMF is the
+  displayed level × (R+50)/R at a numeric load setting R; a 50 Ω setting doubles it.
+- **While CH2 is on, levels and shape are locked.** Apply, presets, arbitrary uploads,
+  `.RAF` loads, load changes and amplitude/offset writes are refused with HTTP 409.
+  Frequency and phase stay live.
+- **Reads watch the output.** A read that finds CH2 on outside the envelope switches it
+  off and leaves a warning on the page.
+- **Releasing the box switches it off.** Disconnect and connect (the page's buttons) turn a
+  reserved output off first, and keep the instrument if they cannot.
+
+The driver opens the DG822 with VISA's exclusive lock, so the CLI or the GUI is refused
+("held by another program") while the panel holds it. There is no HTTP route to reserve or
+release, CH1 sends exactly the SCPI it sent before, and the front panel, the Vrms amplitude
+unit, modulation/SUM/harmonics and the instrument's TRACK/coupling settings are out of the
+session's reach. See [docs/DESIGN.md](docs/DESIGN.md) §7 for what that
+means, and `tools/test_reservation.py` for the tests.
+
 ---
 
 ## Arbitrary Waveforms

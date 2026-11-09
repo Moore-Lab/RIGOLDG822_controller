@@ -165,6 +165,32 @@ h2:first-child { margin-top:4px; }
 .dot.rec  { background:#f55; animation:recblink 1.6s infinite; }
 @media (prefers-reduced-motion: reduce) { .dot.rec { animation:none; } }
 
+/* --------------------------------------------------- channel reservation -- */
+/* A reserved channel is wired to an input with a voltage envelope
+   (DG822Session.reserve). Blue rather than amber or red: it is a standing
+   property of the wiring, not a warning. If the envelope is ever left, the
+   watchdog's line arrives in the limit box like every other warning. */
+.resvpill { display:inline-flex; align-items:center; background:#0f2433;
+            border:1px solid #3a7ca5; border-radius:12px; padding:2px 8px;
+            color:#bde; font-size:11px; letter-spacing:.04em; }
+/* Same [hidden] trap as .simbadge and .recpill: a reservation label left on a
+   channel nobody reserves would claim a guard that is not there. */
+.resvpill[hidden] { display:none; }
+.resv { background:#0d1b24; border:1px solid #2f6a8f; border-radius:4px;
+        color:#bcd; font-size:12px; padding:6px 8px; margin:0 0 8px;
+        display:flex; flex-direction:column; gap:2px; word-break:break-word; }
+.resv[hidden] { display:none; }
+.resv b { color:#def; font-weight:600; }
+.resv .good { color:#8c8; }
+.resv .bad { color:#fb3; }
+/* A refused request is not a live hazard (nothing was sent), so it is set
+   apart from the red limit box; it stays until the next write succeeds. */
+.warnbox.refusal { background:#1d1430; border-color:#86c; color:#e6d9ff; }
+.lockhint { color:#8bd; }
+.lockhint[hidden] { display:none; }
+/* Before .card.chan.on, which must win: a live output outranks a label. */
+.card.chan.reserved { border-color:#2f6a8f; }
+
 /* A live output is the state that can damage something downstream, so the whole
    card is marked, not just the button (dock idiom: .card.recording). */
 .card.chan.on { border-color:#a33; box-shadow:0 0 0 1px #a33 inset; }

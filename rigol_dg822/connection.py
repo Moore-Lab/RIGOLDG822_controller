@@ -35,6 +35,15 @@ except Exception as _exc:  # pragma: no cover - depends on the host
 else:
     _PYVISA_ERROR = None
 
+# VISA's numbers, spelled out because pyvisa may not be importable here (the sim
+# path) and these are fixed by the VISA specification, not by pyvisa.
+_VI_EXCLUSIVE_LOCK = 1                        # AccessModes.exclusive_lock
+_VI_ERROR_RSRC_LOCKED = -1073807345           # StatusCode.error_resource_locked
+
+
+class _HeldElsewhere(Exception):
+    """Another VISA session holds the instrument's exclusive lock."""
+
 
 class DG822Connection:
     """
@@ -76,7 +85,22 @@ class DG822Connection:
         # Why the last backend attempt failed, so callers can say so instead of
         # reporting a bare "no devices found".
         self._backend_error: Optional[str] = None
-        
+        # Why the last connect() failed to open the instrument, worded for the
+        # operator (for example: another program holds it).
+        self._open_error: Optional[str] = None
+        # True when the open session holds VISA's exclusive lock.
+        self._exclusive = False
+
+    @property
+    def open_error(self) -> Optional[str]:
+        """Why the last connect() could not open the instrument, or None."""
+        return self._open_error
+
+    @property
+    def exclusive(self) -> bool:
+        """True while this connection holds the instrument's VISA exclusive lock."""
+        return self._exclusive
+
     @property
     def is_connected(self) -> bool:
         """Return True if connected to instrument."""
@@ -310,8 +334,13 @@ class DG822Connection:
             print(f"Hint: connect to {SIM_RESOURCE} to run against the simulator.")
             return False
         
+        # A session this object opened earlier still holds the exclusive lock,
+        # and VISA refuses a second session even from the same process: release
+        # it first, or a reconnect after a failed one would lock itself out.
+        self._close_instrument()
+        self._open_error = None
         try:
-            self._instrument = self._rm.open_resource(self._resource_name)
+            self._instrument = self._open_owned(self._resource_name)
             self._instrument.timeout = self._timeout
             
             # Configure for proper line termination
@@ -333,21 +362,69 @@ class DG822Connection:
                 return True
             else:
                 print("Error: No response from instrument")
+                self._open_error = f"{self._resource_name} did not answer *IDN?"
+                self._close_instrument()
                 return False
-                
+
+        except _HeldElsewhere as e:
+            print(f"Connection error: {e}")
+            self._open_error = str(e)
+            self._connected = False
+            self._close_instrument()
+            return False
         except Exception as e:
             print(f"Connection error: {e}")
+            self._open_error = f"could not open {self._resource_name}: {e}"
             self._connected = False
+            self._close_instrument()
             return False
-    
-    def disconnect(self) -> None:
-        """Disconnect from the instrument."""
-        if self._instrument:
+
+    def _open_owned(self, name: str):
+        """Open ``name`` holding VISA's exclusive lock, so no other program can
+        talk to the instrument while this one owns it.
+
+        Load-bearing for any channel reservation (webapp.DG822Session.reserve):
+        the session judges only the SCPI it sends itself, and a second process
+        (the CLI, the tkinter GUI, another panel) on a shared USB session could
+        rewrite a reserved channel unseen and shift the replies the session's
+        own checks parse. VISA does not make a session exclusive by default.
+
+        Raises _HeldElsewhere when another session holds the lock. Any other
+        refusal of the lock (a backend that does not implement locking) falls
+        back to an unlocked open: losing the generator over a missing feature
+        would cost the nebulizer, which is worse than the unlocked state that
+        was the only state before this lock existed. It says so on the log.
+        """
+        try:
+            instr = self._rm.open_resource(name, access_mode=_VI_EXCLUSIVE_LOCK)
+            self._exclusive = True
+            return instr
+        except Exception as e:
+            if getattr(e, "error_code", None) == _VI_ERROR_RSRC_LOCKED:
+                raise _HeldElsewhere(
+                    f"{name} is held by another program (VISA exclusive lock). "
+                    f"Close the other DG822 program -- the CLI, the tkinter GUI "
+                    f"or another panel -- and connect again.") from e
+            first = e
+        instr = self._rm.open_resource(name)
+        self._exclusive = False
+        print(f"Note: opened {name} WITHOUT an exclusive lock ({first}); "
+              f"another program could still open it and write to it.")
+        return instr
+
+    def _close_instrument(self) -> None:
+        # Closing the VISA session is also what releases the exclusive lock.
+        if self._instrument is not None:
             try:
                 self._instrument.close()
             except Exception:
                 pass
             self._instrument = None
+        self._exclusive = False
+
+    def disconnect(self) -> None:
+        """Disconnect from the instrument."""
+        self._close_instrument()
         self._connected = False
         self._idn_string = None
         print("Disconnected from instrument")

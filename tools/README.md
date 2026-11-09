@@ -57,6 +57,7 @@ absorbed.
 | `test_e2e.py` | hardware, or the simulator | The GUI's upload flow through `DG822Controller` |
 | `test_safety.py` | nothing (simulator) | Regression tests for every way an output could be left driving, or the page could show a level the instrument is not emitting |
 | `test_unanswered_queries.py` | nothing (simulator) | Every query the web page and CLI send is one the DG822 answers. An unrecognised query is never answered, so each one costs the full 5 s VISA timeout — this is what made every page refresh take 10 s |
+| `test_reservation.py` | nothing (simulator) | A reserved channel (`DG822Session.reserve`) cannot be driven outside its voltage envelope: every refusal and allowed path, the EMF formula, the watchdog, the HTTP 409s, and CH1's SCPI unchanged; also the exclusive VISA lock on connect (a fake resource manager) and the ten review findings of 2026-11-02. Unlike the scripts above it is also a pytest module: `python -m pytest tools/test_reservation.py` |
 
 `test_e2e.py` is the one hardware script that can run without hardware: it goes
 through the controller rather than raw pyvisa, so changing its `VISA` constant to

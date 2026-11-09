@@ -17,7 +17,12 @@
  *    no fonts. The rig has no internet;
  *  - failures degrade. A missing instrument, a missing VISA backend or a SCPI
  *    timeout leaves the controls disabled and the reason on screen, never a
- *    blank pane and never an exception in the console.
+ *    blank pane and never an exception in the console;
+ *  - a reserved channel (CH.reserved, see DG822Session.reserve) is labelled
+ *    with its owner and envelope, and while its output is on the controls the
+ *    server would refuse are disabled. The server stays the authority: the
+ *    lock only spares the operator a 409, and a 409 that comes back anyway is
+ *    shown on the card in full.
  *
  * Deliberately absent: a global resetStream(). The shell calls that on every
  * pane switch to suspend and re-arm live media (xsphere_daq/static/shell.js);
@@ -241,6 +246,25 @@ function truthy(v) {
   if (typeof v === "string") return /^(1|on|true|yes|inv|inverted)$/i.test(v.trim());
   return !!v;
 }
+
+// Reservation wording, kept identical to the server's refusals so the card and
+// a 409 never describe one envelope two ways: "0-5 V", or "-1..4 V" once a
+// minus sign would make the dash ambiguous.
+function spanText(lo, hi) { return sig(lo, 4) + (lo >= 0 ? "-" : "..") + sig(hi, 4) + " V"; }
+function emfText(env) { return Number(env[0]).toFixed(2) + ".." + Number(env[1]).toFixed(2) + " V"; }
+function loadText(l) { return isHighZ(l) ? "High-Z" : sig(Number(l), 6) + " Ω"; }
+function sameLoad(actual, wanted) {
+  if (actual == null) return false;            // not read yet: unknown, not High-Z
+  if (isHighZ(wanted)) return isHighZ(actual);
+  return typeof actual === "number" && Math.abs(actual - Number(wanted)) <= 0.5;
+}
+const KEY_LABELS = { frequency: "frequency", phase: "phase", duty_cycle: "duty cycle",
+                     pulse_width: "pulse width", symmetry: "symmetry" };
+function keysText(keys) {
+  const k = (keys || []).map(x => KEY_LABELS[x] || x);
+  if (!k.length) return "";
+  return k.length === 1 ? k[0] : k.slice(0, -1).join(", ") + " and " + k[k.length - 1];
+}
 function normRunMode(m) {
   const s = String(m == null ? "" : m).toLowerCase();
   if (/cyc|burst/.test(s)) return "cycles";
@@ -445,12 +469,15 @@ function chanHTML(n) {
     '<h3><span class="dot off" id="ch' + n + '-dot"></span> CH' + n +
       '<span class="recpill" id="ch' + n + '-onpill" hidden>' +
         '<span class="reclabel">output on</span></span>' +
+      '<span class="resvpill" id="ch' + n + '-resvpill" hidden></span>' +
       '<span class="spacer"></span>' +
       '<span class="val" id="ch' + n + '-head"></span></h3>' +
+    '<div class="resv" id="ch' + n + '-resv" hidden></div>' +
 
     '<canvas class="preview" id="ch' + n + '-cv" role="img" ' +
       'aria-label="CH' + n + ' waveform preview"></canvas>' +
     '<div class="warnbox limitwarn" id="ch' + n + '-limwarn" hidden></div>' +
+    '<div class="warnbox refusal" id="ch' + n + '-refusal" role="status" hidden></div>' +
     '<div class="warnbox" id="ch' + n + '-pvwarn" hidden></div>' +
 
     '<div class="row">' +
@@ -573,11 +600,18 @@ function makeChannel(n) {
     cv: $("ch" + n + "-cv"),
     pvwarn: $("ch" + n + "-pvwarn"),
     limwarn: $("ch" + n + "-limwarn"),
+    resvpill: $("ch" + n + "-resvpill"),
+    resv: $("ch" + n + "-resv"),
+    refusal: $("ch" + n + "-refusal"),
+    loadRadios: Array.from(document.querySelectorAll('input[name="ch' + n + '-load"]')),
     last: null,          // last CH document from the server
     offAt: null,         // unix seconds, or null
     pvTimer: null,
     pvSeq: 0,
     holdUntil: 0,        // hold an error on screen long enough to read
+    res: null,           // the channel's reservation, or null
+    locked: false,       // reserved AND output on: level/shape controls held
+    hadRes: false,       // a reservation was painted last time (so its lock can be lifted)
   };
 
   const editable = [c.wave, c.freq, c.frequnit, c.amp, c.off, c.phase,
@@ -699,6 +733,7 @@ function makeChannel(n) {
     if (!ch) return;
     c.last = ch;
     editable.forEach(clean);
+    c.refusal.hidden = true;           // a write went through: the last refusal is history
     c.paint(ch, true);
     c.schedulePreview();
   };
@@ -706,6 +741,23 @@ function makeChannel(n) {
   c.hold = (msg) => {
     line(c.statLine, msg, true);
     c.holdUntil = Date.now() + 4000;   // hold the message across refreshes
+  };
+
+  // A failed write, reported where the operator is looking. A 409 is the
+  // reservation's refusal: it names the owner, the envelope and what to change,
+  // which is too long for the status line and too important to vanish after
+  // four seconds, so it stays on the card until the next write succeeds.
+  c.failed = (label, r) => {
+    if (r.status === 409) {
+      c.refused(errOf(r));
+      c.hold(label + ": refused by CH" + n + "'s reservation (details on the card)");
+    } else {
+      c.hold(label + ": " + errOf(r));
+    }
+  };
+  c.refused = (msg) => {
+    c.refusal.textContent = "refused at " + new Date().toLocaleTimeString() + ": " + msg;
+    c.refusal.hidden = false;
   };
 
   c.applyAll = async () => {
@@ -730,11 +782,11 @@ function makeChannel(n) {
     c.applyBtn.disabled = true;
     try {
       const r = await post("/ch/" + n + "/apply", body);
-      if (!r.ok) { c.hold("apply: " + errOf(r)); return; }
+      if (!r.ok) { c.failed("apply", r); return; }
       c.adopt(r.j);
       line(c.statLine, "applied · " + fmtFreq(body.frequency) + " · " +
         sig(body.amplitude, 4) + " Vpp", false);
-    } finally { c.applyBtn.disabled = false; }
+    } finally { c.applyBtn.disabled = c.locked; }
   };
 
   // Enter applies the focused field on its own: the operator asked for that one
@@ -744,7 +796,7 @@ function makeChannel(n) {
     const body = {};
     body[param] = value;
     const r = await post("/ch/" + n + "/set", body);
-    if (!r.ok) { c.hold(label + ": " + errOf(r)); return; }
+    if (!r.ok) { c.failed(label, r); return; }
     c.adopt(r.j);
     line(c.statLine, label + " → " + (param === "frequency"
       ? fmtFreq(value) : sig(value, 6)), false);
@@ -770,7 +822,7 @@ function makeChannel(n) {
     c.outBtn.disabled = true;
     try {
       const r = await post("/ch/" + n + "/output", body);
-      if (!r.ok) { c.hold("output: " + errOf(r)); return; }
+      if (!r.ok) { c.failed("output", r); return; }
       c.adopt(r.j);
       line(c.statLine, on ? "output on" : "output off", false);
     } finally { c.outBtn.disabled = false; }
@@ -862,6 +914,82 @@ function makeChannel(n) {
     c.detail.innerHTML = det.map(t =>
       '<span>' + t.replace(/&/g, "&amp;").replace(/</g, "&lt;") + '</span>').join("");
     c.tick();
+    c.paintReservation(ch);
+  };
+
+  // ---- reservation -------------------------------------------------------
+  /* What the server refuses while a reserved channel's output is on, mirrored
+     so the operator meets the rule before the 409: waveform, amplitude, offset,
+     load and apply, plus every per-parameter field the reservation does not
+     list as live. Frequency and phase are live by default -- retuning a running
+     output is what the reservation leaves free. Fields keep any half-typed
+     value through the lock (disabling never writes a value), and polls still
+     never overwrite them: fill() skips dirty fields as always. */
+  const keyEls = {
+    frequency: [c.freq, c.frequnit], phase: [c.phase], duty_cycle: [c.duty],
+    pulse_width: [c.pw, c.pwunit], symmetry: [c.symm],
+    amplitude: [c.amp], offset: [c.off],
+  };
+
+  c.lockReason = (what) => "CH" + n + " is reserved by " + (c.res ? c.res.owner : "?") +
+    " and its output is on: " + what + " would rewrite its levels, so it waits " +
+    "until CH" + n + " is switched off.";
+
+  c.paintReservation = (ch) => {
+    const res = ch.reserved || null;
+    c.res = res;
+    const on = truthy(ch.output);
+    c.locked = !!res && on;
+    c.card.classList.toggle("reserved", !!res);
+    c.resvpill.hidden = !res;
+    c.resv.hidden = !res;
+    if (res) {
+      c.resvpill.textContent = "reserved · " + res.owner;
+      const env = Array.isArray(ch.envelope_emf) ? ch.envelope_emf : null;
+      const tol = typeof res.tolerance_v === "number" ? res.tolerance_v : 0;
+      const loadOk = sameLoad(ch.impedance, res.load);
+      const inside = !!env && loadOk &&
+        env[0] >= res.vmin - tol && env[1] <= res.vmax + tol;
+      let now = env
+        ? "Now: EMF " + emfText(env) + (loadOk ? "" : " at a " + loadText(ch.impedance) + " load setting")
+        : "Now: the level cannot be bounded (noise, a shape with no level model, " +
+          "or a level not read yet)";
+      if (!inside && !on) now += ", so output on is refused until that changes";
+      const live = keysText(res.live_keys);
+      const rows = [
+        "<b>Reserved by " + esc(res.owner) + "</b>: EMF " + esc(spanText(res.vmin, res.vmax)) +
+          " at a " + esc(loadText(res.load)) + " load setting.",
+        '<span class="' + (inside ? "good" : "bad") + '">' + esc(now) + ".</span>",
+        c.locked
+          ? "Output on: waveform, amplitude, offset, load, presets and arbitrary " +
+            "loads for CH" + n + " are locked" + (live ? "; " + esc(live) + " stay live." : ".")
+          : "Output off: every setting is free; output on checks them against the envelope first.",
+      ];
+      c.resv.innerHTML = rows.map(t => "<div>" + t + "</div>").join("");
+    }
+    c.applyLock();
+  };
+
+  c.applyLock = () => {
+    // A channel that has never been reserved is left exactly as setEnabled and
+    // paint leave it; only a reservation, or lifting one, touches the controls.
+    if (!c.res && !c.hadRes) { paintTargets(); return; }
+    c.hadRes = !!c.res;
+    const live = new Set((c.res && c.res.live_keys) || []);
+    const tip = c.locked
+      ? "locked while the output is on: CH" + n + " is reserved by " + c.res.owner : "";
+    const hold = (el, locked) => {
+      el.disabled = !connected || locked;
+      if (locked) { el.title = tip; el.dataset.locktip = "1"; }
+      else if (el.dataset.locktip) { el.removeAttribute("title"); delete el.dataset.locktip; }
+    };
+    for (const k of Object.keys(keyEls)) {
+      for (const el of keyEls[k]) hold(el, c.locked && !live.has(k));
+    }
+    hold(c.wave, c.locked);
+    hold(c.applyBtn, c.locked);
+    for (const r of c.loadRadios) hold(r, c.locked);
+    paintTargets();
   };
 
   c.tick = () => {
@@ -931,6 +1059,7 @@ function makeChannel(n) {
   c.outBtn.onclick = c.toggleOutput;
   $("ch" + n + "-revert").onclick = () => {
     editable.forEach(clean);
+    c.refusal.hidden = true;
     if (c.last) c.paint(c.last, true);
     c.showExtras();
     c.showFreq();
@@ -942,7 +1071,7 @@ function makeChannel(n) {
     el.addEventListener("change", async () => {
       const v = el.value === "50" ? 50 : "high-z";
       const r = await post("/ch/" + n + "/load", { impedance: v });
-      if (!r.ok) { c.hold("load: " + errOf(r)); return; }
+      if (!r.ok) { c.failed("load", r); return; }
       c.adopt(r.j);
       line(c.statLine, "load → " + (v === 50 ? "50 Ω" : "High-Z"), false);
     });
@@ -1335,13 +1464,48 @@ async function arbUpload() {
   line($("arb-stat"), "uploading " + arb.points + " points to CH" + body.channel + "…", false);
   try {
     const r = await post("/arb/upload", body);
-    if (!r.ok) { line($("arb-stat"), "upload: " + errOf(r), true); return; }
+    if (!r.ok) { refusedOn(body.channel, r); line($("arb-stat"), "upload: " + errOf(r), true); return; }
     const c = CH[body.channel];
     if (c) c.adopt(r.j);
     line($("arb-stat"), "uploaded " + body.name + " to CH" + body.channel +
       (body.save_raf ? " and stored " + body.name + ".RAF" : ""), false);
     refreshFiles();
-  } finally { btn.disabled = false; }
+  } finally { btn.disabled = false; paintTargets(); }
+}
+
+// A 409 from a write aimed at a channel from outside its card (arb, presets):
+// the full refusal goes on that channel's card as well as on this block's line.
+function refusedOn(n, r) {
+  if (r.status === 409 && CH[n]) CH[n].refused(errOf(r));
+}
+
+/* The arb block and the presets write to a channel chosen by a select or a
+   radio, not by the card, so a reserved channel's lock is mirrored here too:
+   while the TARGET is reserved and on, its write button is held and a note
+   says why. Choosing the other channel frees it at once. Nothing is touched
+   unless some channel is (or just was) locked, so an unreserved panel behaves
+   exactly as it did before reservations existed. */
+let targetsHeld = false;
+function paintTargets() {
+  const locked = n => !!(CH[n] && CH[n].locked);
+  const any = [1, 2].some(locked);
+  if (!any && !targetsHeld) return;
+  targetsHeld = any;
+  const hold = (btnId, noteId, n, what) => {
+    const l = locked(n);
+    $(btnId).disabled = !connected || l;
+    $(noteId).textContent = l ? CH[n].lockReason(what) : "";
+    $(noteId).hidden = !l;
+  };
+  hold("arb-upload", "arb-uplock", parseInt($("arb-upch").value, 10), "an arbitrary upload");
+  hold("arb-loadraf", "arb-raflock", parseInt($("arb-rafch").value, 10), "loading a .RAF");
+  const target = radioValue("preset-ch") || "1";
+  const held = (target === "both" ? [1, 2] : [parseInt(target, 10)]).filter(locked);
+  for (const b of $("preset-list").querySelectorAll("button")) {
+    b.disabled = !connected || held.length > 0;
+  }
+  $("preset-lock").textContent = held.length ? CH[held[0]].lockReason("a preset") : "";
+  $("preset-lock").hidden = !held.length;
 }
 
 async function arbSaveCsv() {
@@ -1383,7 +1547,7 @@ async function arbLoadRaf() {
   if (!name) { line($("arb-stat"), "no instrument waveform selected", true); return; }
   const ch = parseInt($("arb-rafch").value, 10);
   const r = await post("/arb/load-raf", { name: name, channel: ch });
-  if (!r.ok) { line($("arb-stat"), "load .RAF: " + errOf(r), true); return; }
+  if (!r.ok) { refusedOn(ch, r); line($("arb-stat"), "load .RAF: " + errOf(r), true); return; }
   if (CH[ch]) CH[ch].adopt(r.j);
   line($("arb-stat"), "loaded " + name + " into CH" + ch, false);
 }
@@ -1426,12 +1590,16 @@ async function loadPresets() {
         const chans = target === "both" ? [1, 2] : [parseInt(target, 10)];
         for (const n of chans) {
           const rr = await post("/presets/apply", { id: p.id, channel: n });
-          if (!rr.ok) { line($("preset-stat"), "preset: " + errOf(rr), true); return; }
+          if (!rr.ok) {
+            refusedOn(n, rr);
+            line($("preset-stat"), "preset: " + errOf(rr), true);
+            return;
+          }
           if (CH[n]) CH[n].adopt(rr.j);
         }
         line($("preset-stat"), (p.label || p.id) + " → " +
           (target === "both" ? "CH1 and CH2" : "CH" + target), false);
-      } finally { b.disabled = false; }
+      } finally { b.disabled = false; paintTargets(); }
     };
     host.appendChild(b);
   }
@@ -1510,6 +1678,9 @@ function adopt(st) {
   $("preset-notice").textContent =
     "not connected — a preset writes straight to the instrument, " +
     "so there is nothing to apply to yet.";
+  // Last: the lines above re-enable every write button, and a reserved
+  // channel that is on must not get its arb and preset paths back that way.
+  paintTargets();
 }
 
 async function poll() {
@@ -1580,6 +1751,13 @@ function boot() {
   $("arb-storeraf").onclick = arbStoreRaf;
   $("arb-loadraf").onclick = arbLoadRaf;
   $("arb-files").onclick = refreshFiles;
+  // A reserved, live channel holds the write buttons aimed at it; re-aiming
+  // them must re-check at once, not on the next poll.
+  $("arb-upch").addEventListener("change", paintTargets);
+  $("arb-rafch").addEventListener("change", paintTargets);
+  for (const el of document.querySelectorAll('input[name="preset-ch"]')) {
+    el.addEventListener("change", paintTargets);
+  }
   $("arb-freq").addEventListener("input", arbInfo);
   $("arb-frequnit").addEventListener("change", arbInfo);
   $("arb-points").addEventListener("input", arbInfo);

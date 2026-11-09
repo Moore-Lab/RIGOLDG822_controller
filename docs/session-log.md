@@ -15,6 +15,193 @@ the code is shaped the way it is.
 
 ---
 
+## 2026-11-02 — A reserved channel that may be ramped, and a stop that may leave one driving
+
+A second DG822 now drives a laser's pump-diode current, and that load breaks two
+assumptions this package was built on. Both are now explicit options rather than
+rewrites, so the nebulizer/chopper behaviour is byte-for-byte unchanged. All 23
+`tools/test_reservation.py` tests, `test_safety.py` and `test_unanswered_queries.py`
+still pass; the parent's suite (177) passes.
+
+**1. `reserve(..., dc_level=True)` and `set_dc_level(n, volts)`.** The reservation
+refuses live level writes because amplitude and offset move one write at a time,
+through states nothing checked. That argument does not hold for **DC**, which has
+exactly one level: writing the offset alone steps monotonically from one checked
+value to the next. `set_dc_level` is the single sanctioned path — it re-reads the
+channel under the lock, refuses unless the function really is DC and the load is
+still the reserved one, clamps the value into the envelope (rather than refusing, so
+a ramp that overshoots by rounding stops at the edge), and sends one
+`:VOLTage:OFFSet`. `live_keys` still refuses `offset`, and `apply`, presets, arb
+uploads and `set_load` are still refused while a reserved output drives.
+
+**2. `reserve(..., on_violation="restore_dc")`.** The watchdog switched a
+misbehaving channel OFF, documented as "OFF is always safe for the protected input".
+That is true of every load here except this one: the laser's MOD IN reads an absent
+output as the front-panel current, so switching off is how the laser comes *on*.
+`restore_dc` re-asserts the last commanded level and leaves the output driving;
+switching off remains the fallback when the level cannot be restored, because by
+then the channel is outside its envelope and an uncontrolled waveform is worse — but
+it now says so loudly and sets `session.error`. `restore_dc` requires `dc_level`.
+
+**3. `stop(keep_on=(n,))`**, also on the module-level `stop()`. Releases the VISA
+session without switching the named channels off, for the same load. Every channel
+not named still goes off, so the unused half of that generator goes quiet as usual.
+
+Policy — what a safe rate is, what the volts mean in amps, when an output may be
+raised — deliberately stays out of this package and lives in the parent
+(`xsphere_daq/laser_link.py`): it belongs to what is wired to the channel, not to
+the generator.
+
+## 2026-11-02 — Reservation review: ten findings, nine fixed, one documented
+
+A review of the reservation (same day, simulator only) found ten issues. Each fix has a
+test in `tools/test_reservation.py`, and each test was red with its fix reverted (12
+mutants, all killed). CH1's SCPI is unchanged: the golden test against `5fee3f7` passes.
+
+- **A second program could share the USB session** (`connection.py`). DESIGN §3 said
+  "the underlying VISA session is exclusive"; nothing made it so. `connect()` now opens with
+  VISA's exclusive lock, so the CLI or the GUI is refused with "held by another program".
+  A backend without locking falls back to an unlocked open, flagged on the log. A failed
+  connect now closes what it opened, so a retry cannot lock itself out. `devices()` lists
+  the held box itself, since discovery's own `*IDN?` is refused by the lock. *Bench check
+  pending:* that NI-VISA refuses the CLI while the panel holds the box.
+- **A stray `:OUTPut2:STATe?` reply read as "off"** let a level write through on a live
+  reserved channel and kept the watchdog quiet. Reserved channels now parse it strictly
+  (new `DG822Output.get_state_strict`: ON/1, OFF/0, else unknown). Unknown gives 503 for
+  a write, and the watchdog sends OFF on a violation unless the read saw the output OFF.
+  CH1 keeps the lenient `get_state`.
+- **Disconnect and connect left a reserved output driving, unwatched.** Both now switch a
+  reserved output off first, and keep the instrument (with `error` saying why) if they
+  cannot.
+- **The watchdog cancelled a run's timer before its OFF.** A failed OFF lost the run's own
+  switch-off. The timer is now cancelled only after a successful OFF.
+- **A NaN or infinite level passed the gate and blinded the watchdog.** It is now a
+  problem ("levels"), refused and tripped like an envelope violation.
+- **A channel given as `"2"` skipped the guard and still reached the wire** (an arb
+  upload sent its data and levels). Every public method now takes only the integer 1 or 2
+  and raises `LookupError` (404) before any SCPI.
+- **The watchdog printed under the session lock.** A cmd console with text selected
+  (QuickEdit) blocks writes, which would hold up the nebulizer's timed OFF. The line is now
+  printed from a thread of its own.
+- **A bad duration during a CH1 burst left CH1 on with no timer** (pre-existing):
+  `set_output(1, True, seconds=1e9)` cancelled the timer and then rejected the duration.
+  The duration is now judged first for every channel. It sends no SCPI, so CH1's commands
+  are unchanged; only a rejected request now leaves the burst's timer alone.
+- **Docs:** DC and noise take 13 queries to read, not "about 8" (`APPLy?` answers them with
+  DEF placeholders). A test now runs that fallback path with the instrument's DEF reply.
+- **Not fixed, documented:** AM above 100 %, external AM, the ASK hop, SUM and the
+  harmonic generator change the output without changing `APPLy?`, so neither gate nor
+  watchdog sees them. Nothing here sends those commands. Reading them needs
+  `:SOURce2:MOD?`, `:SUM?` and `:HARMonic?`, which are unverified on fw 00.02.06, so they
+  are a gap-table row with that bench check (DESIGN §7).
+
+---
+
+## 2026-11-02 — Channel reservations: CH2 may not leave 0-5 V
+
+**Context.** DG822 CH2 now drives the EXT REF IN of a Thorlabs MC2000B optical chopper
+(TTL/CMOS, 0-5 V, 200 Ω input), and the chopper's REF OUT goes to PicoScope input E. CH1 is
+still the nebulizer. Nothing in the session stopped CH2 leaving 0-5 V:
+- its current configuration is the `*RST` sine of 5 Vpp on 0 V, about -2 V at the input if
+  it were switched on;
+- `apply()` defaults to exactly that;
+- `set_params` writes amplitude before offset;
+- presets, arbitrary uploads and the one-click 50 Ω radio all rewrite levels.
+
+**What changed** (all in `rigol_dg822/webapp.py`, plus the page; DESIGN.md §7 is the full
+account):
+- `DG822Session.reserve(n, owner=, vmin=, vmax=, load="high-z", live_keys=("frequency",
+  "phase"))`, `release(n)` and `reservation(n)`, plus a public `emf_envelope()`.
+  - The envelope is in open-circuit volts: displayed level × (R+50)/R for a numeric load
+    setting, × 1 for High-Z.
+  - Python only: there is no route, because the page is unauthenticated.
+- **The switch-on is the gate.** `set_output(n, True)` on a reserved channel re-reads it under
+  the lock, using the ordinary read (8 verified queries). It refuses unless that read shows:
+  - the reserved load setting;
+  - a bounded waveform, which excludes noise and unknown shapes;
+  - an EMF envelope inside the reserved range, with 20 mV of slack.
+
+  A value the read did not get back means 503, never the cache. The decision is taken before
+  the channel's timer is touched.
+- **While ON**, these are refused with 409, after one `:OUTPut<n>:STATe?`:
+  - `apply`, presets, arbitrary uploads, `.RAF` loads and `set_load`;
+  - `set_params` keys outside `live_keys`. A mixed payload is refused whole.
+
+  All of them go through with the output off. Still allowed: switch-off, the live keys,
+  polarity, sync, `sync_phases` and `reset`.
+- **Watchdog.** Every read of a reserved channel (`read_channel`, `_read_all`) that finds it
+  ON with a load or envelope violation switches it off at once and cancels its timer. It
+  leaves a sticky warning, first in `warnings` and in `tripped`, which clears at the next
+  successful switch-on. `_read_channel` now returns what that one read got back, and the
+  watchdog judges only that.
+- `ReservationError` maps to 409 in `create_app`; no mapping existed before. Reservations
+  live outside `_ch`, so they survive `reset()`.
+- `channel(n)` / `/api/state` gain `reserved`, `envelope_emf` and `tripped` for both channels.
+- `set_output`'s duration checks moved into `_run_plan`. This was a pure refactor, and CH1
+  runs them in the same place as before.
+- **Page.** A reserved card is labelled with its owner, envelope and current EMF. While it is
+  on:
+  - waveform, amplitude, offset, load and apply are disabled, plus any per-parameter field
+    the reservation does not list as live;
+  - the arb upload, `.RAF` load and preset buttons are held while they target that channel,
+    with a note saying why;
+  - frequency and phase stay live.
+
+  A 409 that comes back anyway is shown in full on the card until the next write succeeds.
+  The page touches nothing unless a channel is, or just was, reserved.
+
+**Tests.** `tools/test_reservation.py` has 13 tests. It prints PASS/FAIL as a script and is
+also a pytest module (test functions, nothing runs at import). It covers:
+- every refusal and every allowed path;
+- the EMF formula at High-Z, 50 Ω and 200 Ω, asserted from the code because the simulator
+  does not rescale on a load change;
+- the watchdog (front-panel changes modelled by writing the simulated channel);
+- the reservation surviving `reset()`;
+- the HTTP mapping;
+- CH1's SCPI pinned against the pre-change code (git `5fee3f7`), and identical with CH2
+  unreserved, reserved, or reserved and driving.
+
+**Mutation check.** 18 runtime mutations were tried and every one turned the suite red. They
+include:
+- no gate, no watchdog, no live guard, one guard per write path;
+- the guard trusting the cache;
+- the EMF ignoring the load;
+- zero slack;
+- the gate reading the cache;
+- reset forgetting;
+- the watchdog keeping the timer;
+- an extra query on unreserved channels.
+
+The first run had two survivors, and both were weak tests: the slack test computed its edge
+from the constant under test, and "CH1 unchanged" only compared runs of the same code. Both
+were fixed.
+
+**Verified:** `tools/test_reservation.py` all pass as a script and under pytest (13 passed),
+`test_safety.py` all pass, `test_unanswered_queries.py` all pass, and the parent's
+`tests/test_nebulizer_history.py` passes (6). The page was exercised in a browser against a
+simulator-only server on 127.0.0.1:8017 with no console errors. It showed the label and the
+locks, held the CH2 preset/upload targets with their notes, rendered a 409 that came back
+anyway on the card, and refused a switch-on after a ±2.5 V apply.
+
+**Not verified on the bench.** Everything above ran on the simulator. The running panel has
+the old code; a restart switches both outputs off, so it is the operator's call. Bench
+checks that would close the gaps are tabulated in DESIGN.md §7: the front panel (KLOCk,
+VOLLimit), the Vrms amplitude unit, TRACK/coupling/channel copy, the counter, the `.RAF`
+target channel, and the load formula.
+
+**Seen, not fixed (pre-existing):** `.row { display:flex }` in `rigol.css` defeats the
+`hidden` attribute (the same trap the file documents for `.simbadge`). Every `.row` the page
+hides stays visible:
+- the per-waveform duty, symmetry, pulse-width, frequency and phase rows, on both cards;
+- the arb block's comb and frequency rows.
+
+A `.row[hidden] { display:none; }` rule is the fix. It was left alone because it changes
+CH1's page.
+
+**Next.** The parent's CH2 adapter reserves CH2 at startup, configures it with the output
+off, switches it on through `set_output`, and polls `read_channel(2)` on its own timer so the
+watchdog runs with no page open. Then the bench checks in DESIGN.md §7.
+
 ## 2026-09-16 — The 10 s page lag: a query the DG822 does not have
 
 **Context.** First use on the bench (DG822 `DG8A262801366`, firmware 00.02.06, NI-VISA):
