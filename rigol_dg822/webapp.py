@@ -85,6 +85,14 @@ the instrument is not connected or a SCPI call fails. The body key is always
 raises, and a catch-all handler turns anything that slips through into a
 readable 503.
 
+A lost link closes the session. A DG822 that re-arrives on USB (a replug, a
+power cycle) leaves the open VISA session dead: writes fail and queries return
+nothing. When a write fails, or a read gets no reply at all, the session asks
+``*IDN?``; if that goes unanswered too it closes the session, so ``connected``
+turns false and ``error`` says what happened, and ``connect`` opens a new one on
+the same address. Reservations survive this, and a timed run that could not be
+stopped is switched off by that connect (``DG822Session._lose_link``).
+
 Never-raise, all the way down: this module imports and the app starts with no
 VISA implementation present, no instrument attached, and no static assets on
 disk. The simulated instrument (``rigol_dg822.sim``) is always offered, so every
@@ -802,6 +810,10 @@ class DG822Session:
         # reservation describes the wiring, which *RST does not change.
         self._reserved: Dict[int, dict] = {}
         self._tripped: Dict[int, dict] = {}
+        # Switch-offs a lost link left owing (_lose_link): channel -> the
+        # resource whose timed run could not be stopped. start() sends them
+        # when it next opens that instrument.
+        self._owed_off: Dict[int, Optional[str]] = {}
 
         self._state_cache: Optional[dict] = None
         self._state_at = 0.0
@@ -851,6 +863,7 @@ class DG822Session:
                     self.sim = self.controller.is_simulated
                     self.ok = True
                     self.error = ""
+                    self._pay_owed_offs()
                     self._prime()
                 else:
                     self.ok = False
@@ -965,6 +978,13 @@ class DG822Session:
         nothing reads it, so the watchdog is gone, and the VISA session is free
         for another program to take. If that switch-off fails, the instrument
         is NOT released (self.error says why), so the watchdog keeps running.
+
+        Unless the instrument does not answer at all. After a USB re-arrival
+        (a replug, a power cycle) the session is dead: nothing sent on it
+        arrives, so the watchdog is already blind, and keeping the session
+        would only block connect(), the one call that can restore the watch.
+        Then the session is closed anyway (``_lose_link``), and ``error`` says
+        the reserved output was left as it was.
         """
         with self.lock:
             self._release()
@@ -973,13 +993,16 @@ class DG822Session:
         """disconnect()'s body. False when a reserved output could not be
         switched off and the instrument was therefore kept. Caller holds the lock."""
         timed = [n for n in CHANNELS if self._ch[n].get("off_at") is not None]
+        unsent = []                           # timed runs whose OFF did not go out
         for n in timed:
             try:
                 _, out = self.require()
-                out.disable(n)
+                if not out.disable(n):
+                    unsent.append(n)
+                    continue
                 self._ch[n]["output"] = False
             except Exception:
-                pass
+                unsent.append(n)
         if self.ok:
             stuck = []
             for n in sorted(self._reserved):
@@ -993,6 +1016,11 @@ class DG822Session:
                     self._ch[n]["output"] = False
                 except Exception:
                     stuck.append(n)
+            if (stuck or unsent) and not self._answers():
+                names = ", ".join(f"CH{n}" for n in sorted(set(stuck) | set(unsent)))
+                self._lose_link(f"switching {names} off for the release failed",
+                                owed=unsent)
+                return True
             if stuck:
                 names = ", ".join(f"CH{n} ({self._reserved[n]['owner']})" for n in stuck)
                 self.error = (f"the DG822 was NOT released: reserved {names} could "
@@ -1020,11 +1048,124 @@ class DG822Session:
             raise _Unavailable("DG822 connection is up but the control layer is not")
         return wf, out
 
-    @staticmethod
-    def _ok(result: bool, what: str) -> None:
-        """The driver reports a failed SCPI write as False, not an exception."""
-        if not result:
-            raise _Unavailable(f"instrument refused {what}")
+    def _ok(self, result: bool, what: str) -> None:
+        """The driver reports a failed SCPI write as False, not an exception.
+
+        False means the write raised in VISA (a timeout, a lost connection), not
+        that the instrument rejected the command: a rejected command is queued
+        as an instrument error and the write still succeeds. So before calling
+        it a refusal, ask whether the instrument still answers at all, and
+        close the session if it does not (``_lose_link``).
+        """
+        if result:
+            return
+        if self.ok and not self._check_link(f"it did not take {what}"):
+            raise _Unavailable(f"DG822 not connected: {self.error}")
+        raise _Unavailable(f"instrument refused {what}")
+
+    # -- a lost link ---------------------------------------------------------
+    def check_link(self, what: str = "a read got no reply") -> bool:
+        """True when the instrument answers ``*IDN?``. When it does not, the
+        session is closed and ``error`` says why (``_lose_link``).
+
+        For an owner that reads the instrument itself (the panel's nebulizer
+        check) and got nothing back: that is how a lost link shows when no page
+        is open to poll. ``what`` describes the failure for the message. One
+        query; nothing is written.
+        """
+        with self.lock:
+            return self._check_link(what)
+
+    def _answers(self) -> bool:
+        """True when the instrument answers ``*IDN?`` on this session. Caller
+        holds the lock."""
+        try:
+            return bool(self.controller.connection.query("*IDN?"))
+        except Exception:
+            return False
+
+    def _check_link(self, what: str, owed=()) -> bool:
+        """After ``what`` failed: True when the instrument still answers, so the
+        failure was something else; False when it does not, and the session
+        has been closed. Caller holds the lock. ``owed`` as for _lose_link."""
+        if not self.ok:
+            return False
+        if self._answers():
+            return True
+        self._lose_link(what, owed=owed)
+        return False
+
+    def _lose_link(self, what: str, owed=()) -> None:
+        """Close a session the instrument no longer answers. Caller holds the lock.
+
+        A DG822 that re-arrives on USB (a replug, a power cycle) leaves this
+        session dead: every write fails, every query returns nothing, and
+        nothing sent on it reaches the instrument. Kept open, it hides that:
+        ``connected`` stays true and the cache keeps the last values, so the
+        page and the panel report a generator that is not there (11-02 and
+        11-12 on the rig). Closing it makes ``connected`` false, puts the
+        reason in ``error`` for every caller, and leaves connect() free to open
+        a new session on the same address.
+
+        Reservations are kept: they describe the wiring, and the watchdog
+        resumes with the first read after connect(). A timed run cannot be
+        stopped through a dead session, so its switch-off is owed: start()
+        sends it when it next opens the same instrument. ``owed`` adds channels
+        whose run already left ``off_at`` (a timer that fired and failed).
+        """
+        owed = set(owed) | {n for n in CHANNELS if self._ch[n].get("off_at") is not None}
+        for n in owed:
+            self._owed_off[n] = self.resource
+        detail = self.controller.connection.last_io_error or "no reply"
+        self._cancel_all_timers()
+        try:
+            self.controller.disconnect()
+        except Exception:
+            pass
+        self.ok = False
+        self._state_cache = None
+        msg = (f"lost the DG822 at {time.strftime('%H:%M:%S')}: {what}, and it "
+               f"did not answer *IDN? either ({detail}). The USB link has "
+               f"probably dropped (a replug or a power cycle), so this session "
+               f"was closed: press connect to open a new one.")
+        if owed:
+            names = ", ".join(f"CH{n}" for n in sorted(owed))
+            msg += (f" {names} had a timed run that could not be switched off: "
+                    f"connect switches it off first, or switch it off at the "
+                    f"instrument.")
+        if self._reserved:
+            names = ", ".join(f"CH{n} ({self._reserved[n]['owner']})"
+                              for n in sorted(self._reserved))
+            msg += (f" Reserved {names} was left as it was and is unwatched "
+                    f"until then.")
+        self.error = msg
+        _log_detached(f"[dg822] {msg}")
+
+    def _pay_owed_offs(self) -> None:
+        """Send the switch-offs a lost link left owing on this instrument.
+        Caller holds the lock; start() calls it right after a connect, before
+        anything else is sent."""
+        owed = sorted(n for n, res in self._owed_off.items() if res == self.resource)
+        out = self.controller.output
+        for n in owed:
+            try:
+                sent = bool(out.disable(n))
+            except Exception:
+                sent = False
+            stamp = time.strftime("%H:%M:%S")
+            if sent:
+                del self._owed_off[n]
+                self._ch[n]["output"] = False
+                msg = (f"CH{n} switched OFF on reconnect ({stamp}): the link to "
+                       f"the DG822 was lost during a timed run, which could not "
+                       f"be stopped then.")
+            else:
+                msg = (f"CH{n} could NOT be switched off on reconnect ({stamp}): "
+                       f"a lost link cut off its timed run. Switch it off at the "
+                       f"instrument.")
+                self.error = msg
+            self._tripped[n] = {"at": time.time(), "message": msg}
+            _log_detached(f"[dg822] {msg}")
 
     # -- reservations --------------------------------------------------------
     def reserve(self, n: int, *, owner: str, vmin: float, vmax: float,
@@ -1297,6 +1438,8 @@ class DG822Session:
         """
         fresh = self._read_channel(n)
         self._invalidate()
+        if not fresh and not self._check_link(f"CH{n}'s read before switch-on got no reply"):
+            raise _Unavailable(f"DG822 not connected: {self.error}")
         problems, _ = _reservation_problems(res, fresh)
         if problems:
             raise ReservationError(_switch_on_refusal(n, res, fresh, problems))
@@ -1345,16 +1488,35 @@ class DG822Session:
         # fails do we fall through to switching off, because whatever is on the
         # channel now is outside the envelope and an uncontrolled waveform is
         # worse than the resting level an off output leaves behind.
+        #
+        # The level put back is the commanded one, or the nearest inside the
+        # envelope when the envelope has since narrowed past it (a laser
+        # ceiling lowered below the present level). Restoring a level that is
+        # itself a violation, and checking it with a read that ran this
+        # watchdog again, recursed until Python's recursion limit broke the
+        # chain. Now the check-read does not watch, and the level is judged here.
         if res.get("on_violation") == "restore_dc" and res.get("dc_last") is not None:
+            commanded = res["dc_last"]
+            level = commanded
+            scale = _emf_scale(res["load"])
+            if scale:
+                level = max(res["vmin"], min(res["vmax"], commanded * scale)) / scale
             try:
                 wf, _ = self.require()
-                self._ok(wf.set_offset(n, res["dc_last"]), ":VOLTage:OFFSet")
-                restored = bool(self._read_channel(n).get("function") == "dc")
+                self._ok(wf.set_offset(n, level), ":VOLTage:OFFSet")
+                after = self._read_channel(n, watch=False)
+                restored = (after.get("function") == "dc"
+                            and not _reservation_problems(res, after)[0])
             except Exception:
-                restored = False
+                after, restored = {}, False
             if restored:
+                fresh.update(after)
+                res["dc_last"] = level
+                moved = ("" if abs(level - commanded) <= ENVELOPE_TOLERANCE_V else
+                         f" (the nearest level inside its envelope; it was "
+                         f"commanded at {commanded:g} V)")
                 msg = (f"CH{n} was driving outside its reservation and has been "
-                       f"put back to DC {res['dc_last']:g} V: {why} ({stamp}). "
+                       f"put back to DC {level:g} V{moved}: {why} ({stamp}). "
                        f"The output was left ON deliberately — {res['owner']} "
                        f"treats a stopped output as the unsafe state.")
                 self._tripped[n] = {"at": time.time(), "message": msg}
@@ -1393,7 +1555,8 @@ class DG822Session:
             msg = (f"CH{n} is driving outside its reservation and could NOT be "
                    f"switched off: {why} ({stamp}). Switch it off at the "
                    f"instrument.")
-            self.error = msg
+            # A link lost on the way (_lose_link) keeps its own message first.
+            self.error = msg if self.ok else f"{self.error} {msg}"
         self._tripped[n] = {"at": time.time(), "message": msg}
         self._invalidate()
         _log_detached(f"[dg822] {msg}")
@@ -1454,7 +1617,8 @@ class DG822Session:
         with self.lock:
             if self.ok:
                 try:
-                    self._read_channel(n)
+                    if not self._read_channel(n):
+                        self._check_link(f"CH{n}'s state read got no reply")
                 except Exception as exc:
                     self.error = f"{type(exc).__name__}: {exc}"
                 self._invalidate()
@@ -1472,18 +1636,27 @@ class DG822Session:
         # /api/state is the page's heartbeat: it must answer even when a query
         # times out mid-poll, or one dropped reply blanks the whole page instead
         # of one stale field.
+        #
+        # A read that got NO reply at all is another matter: it is how a dead
+        # session (a USB re-arrival) shows on a poll, and the cache would keep
+        # serving the old values as current. That is checked, and the session
+        # closed if the instrument does not answer.
         for n in CHANNELS:
             try:
-                self._read_channel(n)
+                got = self._read_channel(n)
             except Exception as exc:
                 self.error = f"CH{n} read failed: {exc}"
+                continue
+            if not got and not self._check_link(f"CH{n}'s state read got no reply"):
+                break
         self._state_at = time.time()
 
-    def _read_channel(self, n: int) -> dict:
+    def _read_channel(self, n: int, watch: bool = True) -> dict:
         """Refresh channel ``n``'s cache from the instrument, then return what
         THIS read got back -- unlike the cache, which keeps whatever an earlier
         read left when a reply is dropped. The reservation checks judge only
-        the returned values."""
+        the returned values. ``watch=False`` skips the watchdog: for the
+        watchdog's own check-read, which judges the result itself."""
         wf, out = self.require()
         c = self._ch[n]
         fresh: dict = {}
@@ -1582,7 +1755,7 @@ class DG822Session:
         if sync is not None:
             c["sync"] = bool(sync)
 
-        if n in self._reserved:
+        if watch and n in self._reserved:
             self._watchdog(n, fresh)
         return fresh
 
@@ -1645,9 +1818,18 @@ class DG822Session:
             self._invalidate()
             try:
                 _, out = self.require()
-                out.disable(n)
+                sent = bool(out.disable(n))
             except Exception as exc:
                 self.error = f"timed run on CH{n} could not switch the output off: {exc}"
+                return
+            # A failed OFF used to pass in silence, leaving the burst driving
+            # with the cache saying off. On a lost link the OFF is owed: the
+            # next connect sends it.
+            if not sent and self._check_link(f"the timed run's OFF on CH{n} did not go out",
+                                             owed=(n,)):
+                self.error = (f"timed run on CH{n} could not switch the output off: "
+                              f"the write failed ({self.controller.connection.last_io_error}). "
+                              f"Switch it off now.")
 
     # -- writes --------------------------------------------------------------
     def apply(self, n: int, payload: dict) -> dict:

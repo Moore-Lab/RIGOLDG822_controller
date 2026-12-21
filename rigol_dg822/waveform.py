@@ -19,6 +19,25 @@ if TYPE_CHECKING:
     from .arbitrary import ArbitraryWaveform
 
 
+#: Full scale of a DAC16 point: SIGNED 16-bit, -32767..+32767, 0 = the centre.
+#:
+#: The DG800 programming guide (:TRACe:DATA:DAC16) says each point is
+#: "0000 to 3FFF", and this driver used to send unsigned 0..16383 with
+#: mid-scale 8192. Measured on DG822 #2 (firmware 00.02.06), 2026-12-04, with a
+#: 60-190 Hz noise buffer asked at 0.3034 Vpp on 0.5 V and scope input E on
+#: the output, the fit of the output against the buffer was
+#: 0.5325 V + 0.0380 V x sample, the same slope for both signs. That is
+#: exactly what signed 16-bit makes of unsigned 14-bit codes: they span
+#: 0..+1/2 of full scale, so the AC is x1/4 and the DC sits Vpp/8 above the
+#: offset (predicted 0.538 V). "Right codes, amplitude x1/4" would leave the DC
+#: at 0.500 V, and unsigned 16-bit would put it at 0.386 V. Readback cannot see
+#: any of this: the instrument reports the Vpp it was set to.
+#:
+#: Confirmed after the change, same test: slope 1.0007 x Vpp/2 (0.1522 V for
+#: x>0, 0.1506 V for x<0), DC 0.496 V above the off level for 0.500 asked.
+DAC16_FULL_SCALE = 32767
+
+
 class WaveformType(Enum):
     """Supported waveform types."""
     SINE = "SINusoid"
@@ -628,7 +647,9 @@ class DG822Waveform:
         Uses the DG800 (non-Pro) binary DAC16 format:
           :SOURce[<n>]:TRACe:DATA:DAC16 VOLATILE,END,#<digits><byte_count><binary_data>
         
-        Data format: unsigned 16-bit, range 0x0000-0x3FFF (0-16383).
+        Data format: SIGNED 16-bit little-endian, -32767..+32767, 0 = centre
+        (see DAC16_FULL_SCALE for the measurement that settled this; the
+        programming guide's "0000 to 3FFF" is wrong for firmware 00.02.06).
         When flag=END, the instrument switches to arbitrary waveform output
         automatically.
         
@@ -656,13 +677,13 @@ class DG822Waveform:
         else:
             normalized = data
         
-        # Convert to unsigned 14-bit DAC values: 0x0000-0x3FFF (0-16383)
-        # -1.0 -> 0x0000 (0), 0.0 -> 0x2000 (8192), +1.0 -> 0x3FFF (16383)
-        dac_data = np.round((normalized + 1.0) / 2.0 * 16383).astype(np.uint16)
-        dac_data = np.clip(dac_data, 0, 0x3FFF)
-        
-        # Each point is 2 bytes (little-endian unsigned 16-bit)
-        binary_data = struct.pack(f'<{len(dac_data)}H', *dac_data)
+        # Signed 16-bit two's complement: -1.0 -> -32767, 0.0 -> 0, +1.0 -> +32767.
+        # NOT the guide's unsigned 0x0000-0x3FFF: see DAC16_FULL_SCALE.
+        dac_data = np.round(np.clip(np.asarray(normalized, dtype=float), -1.0, 1.0)
+                            * DAC16_FULL_SCALE).astype('<i2')
+
+        # Each point is 2 bytes (little-endian signed 16-bit)
+        binary_data = dac_data.tobytes()
         n_points = len(dac_data)
         
         import time

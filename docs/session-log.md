@@ -15,6 +15,91 @@ the code is shaped the way it is.
 
 ---
 
+## 2026-12-04 — DAC16 points are signed 16-bit, not the guide's 0..0x3FFF
+
+- **The symptom.** AI control's first test of the parent's /awgnoise on DG822 #2 CH1 (X piezo; firmware 00.02.06), 00:28:
+  - asked: 60-190 Hz noise at 0.3034 Vpp on 0.5 V;
+  - scope E (10 kS/s) read a quarter of the asked rms, with the band and line spacing right.
+- **The fit.** The output against the uploaded buffer fits E = 0.5325 V (above the off level) + 0.0380 V × sample.
+  - The slope is the same for both signs, so there is no clipping, and b/(Vpp/2) = 0.248.
+  - Signed 16-bit reading of unsigned 14-bit codes predicts exactly that: the codes span 0..+½ full scale, so the AC is ×¼ and the DC is +Vpp/8 (0.538 V).
+  - The alternatives don't fit. "Right codes, amplitude ×¼" leaves the DC at 0.500 V. Unsigned 16-bit puts it at 0.386 V.
+  - The programming guide (p. 2-136, :TRACe:DATA:DAC16) says "0000 to 3FFF". That is wrong for this firmware.
+  - Readback cannot catch it: the instrument reports the Vpp it was set to.
+- **The fix.**
+  - `waveform.upload_arbitrary_waveform` sends `round(x × 32767)` as little-endian int16 (`DAC16_FULL_SCALE`, with the evidence in its comment).
+  - `sim.py` decodes signed 16-bit, so every word is valid.
+  - The parent's `tests/test_awgnoise.py::test_the_dg822_gets_signed_16_bit_points` pins the bytes on the wire and the sim's decode.
+- **Confirmed on the scope, 00:39 retest** (after a panel restart).
+  - Slope b/(Vpp/2) = 1.0007: 0.1522 V for x>0 and 0.1506 for x<0, so two's complement is right.
+  - DC 0.496 above the off level (asked 0.500). rms 99.6 mV (asked 100).
+- **Not touched.** The `tools/` bench scripts still build 14-bit codes of their own. They are diagnostic history, not a suite.
+- **Every arbitrary upload before this was ¼ amplitude and Vpp/8 high.** That covers both DG822s, via the GUI, the CLI or the web page.
+
+## 2026-11-13 — A lost USB link closes the session, and connect recovers it
+
+**Context.** On 11-13 Lucas got "instrument refused OUTPut1 ON" from the nebulizer channel.
+The DG822 had re-arrived on USB on 11-12 at 17:07 (Windows' `LastArrivalDate`), while
+the panel had held it since 11-11 at 10:19. That left the panel's VISA session dead:
+- writes failed;
+- queries returned nothing, and the cache kept serving the last values, so `connected`,
+  the page and readiness all reported a generator that was not there (as on 11-02).
+
+The page could not recover it either. `disconnect()` and `connect()` both refuse to release
+while reserved CH2 (the chopper's EXT REF) cannot be switched off, and on a dead session
+nothing can be. Only a panel restart helped.
+
+**The fix** (`webapp.py`, `connection.py`):
+- **Detecting a dead link.** A write that fails (`_ok`) or a read that gets no reply at all
+  (`_read_all`, `read_channel`, the switch-on gate) now asks `*IDN?`.
+  - If that answers, the failure is reported as before ("instrument refused ...").
+  - If it does not, `_lose_link` closes the session: `connected` goes false, and `error`
+    says what happened, names the VISA error, and says to press connect.
+  - A poll stops after the first silent channel, so it costs one channel's read and one
+    `*IDN?`.
+- **Owners.** `check_link(what)` is the same check for an owner that reads the instrument
+  itself. The panel's nebulizer check calls it when its output query gets no reply, so the
+  dead link is found even with no `/rigol` page open.
+- **Releasing a dead link.** `_release()` releases it even though reserved CH2 could not be
+  switched off. Over a dead link the watchdog is already blind, and keeping the session
+  only blocked `connect()`, which is what restores the watch.
+  - With the instrument answering, the guard holds exactly as before.
+  - Reservations survive the loss, and the watchdog resumes on the first read after
+    connect.
+- **Timed runs.** A timed run whose `OFF` cannot be sent (a burst's timer firing on a dead
+  link) is owed a switch-off. `start()` sends it first when it next opens that instrument,
+  and the channel's first warning says so.
+  - `_timed_off` used to ignore a failed `OFF` in silence, with the cache saying off.
+- **Error detail.** `DG822Connection.last_io_error` keeps the exception text of the last
+  failed write or query, which until now reached only stdout.
+
+**Found on the way: the `restore_dc` watchdog recursed.**
+- **What happened.** When a reservation's envelope narrowed below the present level (the
+  laser link lowering its ceiling), the watchdog put back the commanded level, which was
+  itself outside the envelope. It then checked with a read that ran the watchdog again, and
+  so on.
+  - This went on for about 1000 offset writes, until Python's recursion limit broke the
+    chain.
+  - `test_panel_laser`'s ceiling test passed only through that breakage. The link check
+    above read the `RecursionError` as a dead link.
+- **The fix.** The level put back is now the nearest one inside the envelope, and the
+  check-read does not watch (`_read_channel(watch=False)`). The watchdog judges the
+  result itself, and falls back to switching off when a level cannot fix the violation
+  (for example, a wrong load).
+- The DG822 no longer drives the laser on the rig (the DG1022Z does since 11-05).
+
+**Tests:**
+- `tools/test_lost_link.py` (new, 8 cases): pulls the cable on the simulator and checks the
+  write, the poll, the timer, disconnect, reconnect with CH2 reserved and driving, the
+  owner check and the HTTP routes. On the old code, these tests fail with the rig's own
+  messages ("instrument refused OUTPut1 ON", "NOT released: reserved CH2").
+- `test_reservation.py`: 23 → 24 tests (`test_restore_dc_is_bounded`).
+- `test_safety.py` and `test_unanswered_queries.py` pass.
+- In the parent, `test_nebulizer_history.py` gained the panel-side case, and the full suite
+  passes.
+
+The live panel picks this up only at its next restart.
+
 ## 2026-11-02 — A reserved channel that may be ramped, and a stop that may leave one driving
 
 A second DG822 now drives a laser's pump-diode current, and that load breaks two

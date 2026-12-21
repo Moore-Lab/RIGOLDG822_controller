@@ -90,11 +90,21 @@ class DG822Connection:
         self._open_error: Optional[str] = None
         # True when the open session holds VISA's exclusive lock.
         self._exclusive = False
+        # The exception text of the last failed write or query, or None. A
+        # failed write returns False and a failed query None, so without this
+        # the reason (a timeout, or VI_ERROR_CONN_LOST after a USB re-arrival)
+        # reaches only stdout.
+        self._last_io_error: Optional[str] = None
 
     @property
     def open_error(self) -> Optional[str]:
         """Why the last connect() could not open the instrument, or None."""
         return self._open_error
+
+    @property
+    def last_io_error(self) -> Optional[str]:
+        """The exception text of the last failed write or query, or None."""
+        return self._last_io_error
 
     @property
     def exclusive(self) -> bool:
@@ -339,6 +349,7 @@ class DG822Connection:
         # it first, or a reconnect after a failed one would lock itself out.
         self._close_instrument()
         self._open_error = None
+        self._last_io_error = None
         try:
             self._instrument = self._open_owned(self._resource_name)
             self._instrument.timeout = self._timeout
@@ -448,6 +459,7 @@ class DG822Connection:
             return True
         except Exception as e:
             print(f"Write error: {e}")
+            self._last_io_error = f"{type(e).__name__}: {e}"
             return False
     
     def write_raw(self, data: bytes) -> bool:
@@ -469,6 +481,7 @@ class DG822Connection:
             return True
         except Exception as e:
             print(f"Write raw error: {e}")
+            self._last_io_error = f"{type(e).__name__}: {e}"
             return False
     
     def query(self, command: str) -> Optional[str]:
@@ -492,6 +505,7 @@ class DG822Connection:
             return response
         except Exception as e:
             print(f"Query error: {e}")
+            self._last_io_error = f"{type(e).__name__}: {e}"
             return None
     
     def reset(self) -> bool:

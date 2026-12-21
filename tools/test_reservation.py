@@ -1206,6 +1206,53 @@ def test_bad_duration_keeps_a_running_burst():
         stop(s)
 
 
+@_case
+def test_restore_dc_is_bounded():
+    """A restore_dc watchdog puts back the nearest level inside the envelope,
+    once. It used to put back the commanded level even when a narrowed
+    envelope (a laser ceiling lowered below the present level) excluded it,
+    and its check-read ran the watchdog again: it recursed until Python's
+    recursion limit broke the chain, ~1000 offset writes later."""
+    s, inst = session()
+    laser = "laser MOD IN (test)"
+    try:
+        s.reserve(1, owner=laser, vmin=-10.0, vmax=10.0, dc_level=True,
+                  on_violation="restore_dc")
+        s.set_load(1, "high-z")
+        s.apply(1, {"waveform": "dc", "offset": -10.0})
+        s.set_output(1, True)
+        s.set_dc_level(1, 8.0)
+        wire = Wire(inst)
+        try:
+            s.reserve(1, owner=laser, vmin=-10.0, vmax=2.0, dc_level=True,
+                      on_violation="restore_dc")     # the ceiling drops below 8 V
+            ch = s.read_channel(1)
+        finally:
+            wire.close()
+        offsets = [c for k, c in wire.log if k == "w" and "OFFS" in c.upper()]
+        check("a narrowed envelope: CH1 goes to its edge, still ON",
+              inst.channels[1].offset == 2.0 and inst.channels[1].output and s.ok,
+              f"{inst.channels[1].offset:g} V")
+        check("  ... with one offset write", len(offsets) == 1, f"{len(offsets)} writes")
+        check("  ... and a warning that says it moved",
+              "put back to DC 2 V (the nearest level inside its envelope; it was "
+              "commanded at 8 V)" in (ch["warnings"] or [""])[0], (ch["warnings"] or [""])[0][:70])
+
+        inst.channels[1].offset = 9.0                # out again, and
+        inst.channels[1].impedance = 50.0            # a load a level cannot fix
+        wire = Wire(inst)
+        try:
+            ch = s.read_channel(1)
+        finally:
+            wire.close()
+        offsets = [c for k, c in wire.log if k == "w" and "OFFS" in c.upper()]
+        check("a violation a level cannot fix: switched off, after one offset write",
+              not inst.channels[1].output and len(offsets) == 1, f"{len(offsets)} writes")
+        check("  ... and called the hazard it is", "UNSAFE" in s.error, s.error[:70])
+    finally:
+        stop(s)
+
+
 TESTS = (test_emf_formula, test_reserve_validates_its_terms, test_switch_on_refusals,
          test_switch_on_needs_values_read_now, test_refused_while_on,
          test_allowed_while_on, test_allowed_while_off, test_watchdog,
@@ -1220,7 +1267,8 @@ TESTS = (test_emf_formula, test_reserve_validates_its_terms, test_switch_on_refu
          test_channel_must_be_the_integer_1_or_2,
          test_trip_log_is_not_written_under_the_lock,
          test_dc_and_noise_read_through_def_placeholders,
-         test_bad_duration_keeps_a_running_burst)
+         test_bad_duration_keeps_a_running_burst,
+         test_restore_dc_is_bounded)
 
 
 if __name__ == "__main__":

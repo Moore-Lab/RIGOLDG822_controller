@@ -173,6 +173,7 @@ them rather than independent evidence.
 | Instrument absent, busy or unplugged | `connect()` returns False with a printed reason; controller stays unconnected |
 | A device on the bus that will not answer `*IDN?` | Skipped after a 2 s threaded timeout; discovery continues |
 | SCPI timeout mid-session | Degrades to an unavailable state; never propagates out of the driver |
+| The instrument re-arrives on USB (a replug, a power cycle) | The open session is dead: writes fail, queries return nothing. The web session notices on a failed write, a read with no reply at all, or an owner's `check_link()`, asks `*IDN?`, and if that fails too closes the session: `connected` goes false, `error` says why, and connect opens a new one on the same address. A timed run whose `OFF` could not be sent is switched off by that connect (the channel's first warning says so). It used to stay "connected" with frozen values until the panel restarted (rig, 11-02 and 11-12) |
 | Parameter out of hardware range | Clamped by the layer that owns the limit (e.g. sample rate to 2 kSa/s–30 MSa/s) |
 | Front end asks for a display that is not there | `plot.py` pure helpers work with matplotlib absent; `create_figure()` falls back to Agg |
 | Two owners want the instrument | Not resolvable in software — one must disconnect |
@@ -295,7 +296,12 @@ layer, and any in-process caller.
    gate refuses for a 0-5 V envelope. `disconnect()` and `connect()` (both page buttons)
    switch a reserved output OFF first, whatever its run mode: once the instrument is released
    nothing reads it, so nothing would watch it. If that `OFF` fails they keep the instrument
-   and say why in `error`, so the watchdog keeps running.
+   and say why in `error`, so the watchdog keeps running. **Except on a dead link:** if the
+   instrument does not answer `*IDN?` either (a USB re-arrival, section 6), nothing sent on
+   the session arrives, so the watchdog is already blind and keeping the session would only
+   block `connect()`, the one call that can restore the watch. Then the session is closed,
+   `error` says the reserved output was left as it was, and the reservation and its watchdog
+   resume with the first read after `connect()` (`tools/test_lost_link.py`).
    Every public method takes the channel as the integer 1 or 2. Anything else (`"2"`,
    `True`, `2.0`) is a `LookupError` (404) before any SCPI, because the guards look the
    reservation up by exactly the value given while the driver formats any value into SCPI.

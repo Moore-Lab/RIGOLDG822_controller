@@ -69,7 +69,7 @@ def _timeout_error(timeout_ms) -> Exception:
 # Firmware 00.02.x limits, mirrored so the sim rejects what the hardware rejects.
 MIN_ARB_POINTS = 8
 MAX_ARB_POINTS = 8192
-DAC_FULL_SCALE = 16383  # 14-bit codes stored in 16-bit words
+DAC_FULL_SCALE = 32767  # signed 16-bit, 0 = centre (waveform.DAC16_FULL_SCALE)
 
 # High-Z reads back as 9.9E+37 on the real device; output.get_impedance maps
 # anything above 1e30 to inf, so this value is load-bearing.
@@ -330,15 +330,16 @@ class SimulatedDG822:
                         f"Invalid block data; declared {byte_count} bytes, got {len(payload)}")
             return
 
-        codes = struct.unpack(f"<{byte_count // 2}H", payload)
-        if any(c > 0x3FFF for c in codes):
-            self._error(-222, "Data out of range; DAC16 code above 0x3FFF")
+        # Signed 16-bit, as the real DG822 (firmware 00.02.06) reads them: the
+        # guide's "0000 to 3FFF" is wrong (waveform.DAC16_FULL_SCALE). Every
+        # 16-bit word is a valid point; -32768 is clipped to full scale.
+        codes = struct.unpack(f"<{byte_count // 2}h", payload)
 
         ch = self._channel(index)
         if ch is None:
             return
-        # Inverse of the driver's quantisation: 0 -> -1, 0x2000 -> 0, 0x3FFF -> +1.
-        values = [(c / DAC_FULL_SCALE) * 2.0 - 1.0 for c in codes]
+        # Inverse of the driver's quantisation: -32767 -> -1, 0 -> 0, +32767 -> +1.
+        values = [max(-1.0, c / DAC_FULL_SCALE) for c in codes]
         if mode == "CON" and ch.arb_data:
             ch.arb_data.extend(values)
         else:
